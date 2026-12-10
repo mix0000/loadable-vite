@@ -27,7 +27,7 @@ export interface InputFileSystem {
 
 export type ScriptType = 'script' | 'style'
 
-export interface ChunkAsset {
+export interface Chunk {
   filename: string
   integrity: string | null
   scriptType: ScriptType
@@ -38,9 +38,11 @@ export interface ChunkAsset {
   linkType: 'preload' | 'modulepreload' | 'prefetch'
 }
 
-export type ExtraProps =
-  | Record<string, string | boolean | undefined>
-  | ((asset: ChunkAsset | null) => Record<string, string | boolean | undefined>)
+export type ChunkAsset = Chunk
+
+export type AttrFn = (asset: Chunk | null) => Record<string, string | boolean | undefined>
+
+export type ExtraProps = Record<string, string | boolean | undefined> | AttrFn
 
 export interface ChunkExtractorOptions {
   manifestFile?: string
@@ -84,8 +86,12 @@ export class ChunkExtractor implements ChunkExtractorLike {
     throw new Error('Not implemented: getEntrypointPath')
   }
 
-  getMainAssets(_scriptType?: ScriptType): ChunkAsset[] {
+  getMainAssets(_scriptType?: ScriptType | (string & {})): Chunk[] {
     throw new Error('Not implemented: getMainAssets')
+  }
+
+  getPreAssets(): Chunk[] {
+    throw new Error('Not implemented: getPreAssets')
   }
 
   getRequiredChunksScriptContent(): string {

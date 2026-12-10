@@ -1,5 +1,7 @@
 export {
   ChunkExtractor,
+  type AttrFn,
+  type Chunk,
   type ChunkAsset,
   type ChunkExtractorOptions,
   type ExtraProps,

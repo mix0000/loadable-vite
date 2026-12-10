@@ -2,6 +2,7 @@
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
     "noEmit": true,
+    "types": ["node"],
     "paths": {
       "@loadable-vite/component": ["./packages/component/src/index.ts"],
       "@loadable-vite/server": ["./packages/server/src/index.ts"],

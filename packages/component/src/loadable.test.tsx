@@ -129,16 +129,16 @@ describe('#loadable', () => {
     await waitFor(() => expect(container).toHaveTextContent('loaded'))
   })
 
-  it('supports non-default export via resolveComponent', async () => {
-    const importedModule = { exported: () => 'loaded' }
+  it('supports non-default export via resolveComponent (with inferred props)', async () => {
+    const importedModule = { exported: ({ someProp }: { someProp: string }) => `loaded:${someProp}` }
     const load = vi.fn().mockResolvedValue(importedModule)
     const resolveComponent = vi.fn(({ exported: component }: typeof importedModule) => component)
-    const Component = loadable<{ someProp: string }, typeof importedModule>(load, {
+    const Component = loadable(load, {
       resolveComponent,
     })
     const { container } = render(<Component someProp="123" />)
 
-    await waitFor(() => expect(container).toHaveTextContent('loaded'))
+    await waitFor(() => expect(container).toHaveTextContent('loaded:123'))
     expect(resolveComponent).toHaveBeenCalledWith(
       importedModule,
       expect.objectContaining({

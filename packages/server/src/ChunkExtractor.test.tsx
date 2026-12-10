@@ -377,7 +377,20 @@ describe('ChunkExtractor', () => {
     })
   })
 
-  describe('#getLinkTags & #getLinkElements', () => {
+  describe('#getPreAssets & #getLinkTags & #getLinkElements', () => {
+    it('should return preload assets with styles before scripts via getPreAssets', () => {
+      extractor.addChunk('src/letters/A.tsx')
+      const preAssets = extractor.getPreAssets()
+      expect(preAssets.map(a => `${a.scriptType}:${a.linkType}:${a.url}`)).toEqual([
+        'style:preload:/dist/assets/vendor.css',
+        'style:preload:/dist/assets/main.css',
+        'style:preload:/dist/assets/letters-A.css',
+        'script:modulepreload:/dist/assets/vendor.js',
+        'script:modulepreload:/dist/assets/main.js',
+        'script:modulepreload:/dist/assets/letters-A.js',
+      ])
+    })
+
     it('should emit preload links for CSS first, followed by modulepreload links for scripts', () => {
       extractor.addChunk('src/letters/A.tsx')
       expect(extractor.getLinkTags()).toBe(
