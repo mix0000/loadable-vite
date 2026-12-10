@@ -189,12 +189,16 @@ describe('ChunkExtractor', () => {
       )
     })
 
-    it('should not duplicate type="module" when passed in extraProps', () => {
+    it('should not duplicate type="module" or overwrite type="application/json" when passed in extraProps', () => {
       const tags = extractor.getScriptTags({ type: 'module' })
+      expect(tags).toContain(
+        '<script id="__LOADABLE_REQUIRED_CHUNKS__" type="application/json">[]</script>',
+      )
       expect(tags).toContain(
         '<script type="module" data-chunk="src/main.tsx" src="/dist/assets/main.js"></script>',
       )
       expect(tags).not.toContain('type="module" type="module"')
+      expect(tags).not.toContain('type="application/json" type="module"')
     })
 
     it('should add integrity if available in manifest', () => {
@@ -467,6 +471,7 @@ describe('ChunkExtractor', () => {
             capturedScripts = extractor.getScriptTags()
             pipe(stream)
           },
+          onShellError: reject,
           onError: reject,
         })
       })

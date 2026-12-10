@@ -35,6 +35,15 @@ describe('#loadableReady & SSR hydration', () => {
     vi.restoreAllMocks()
   })
 
+  it('warns and resolves without hanging when a required chunk ID is unregistered', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    injectRequiredChunksScript(['src/DoesNotExist.tsx'])
+
+    await loadableReady()
+
+    expect(warnSpy).toHaveBeenCalled()
+  })
+
   it('warns and resolves when required chunks script is missing', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const done = vi.fn()

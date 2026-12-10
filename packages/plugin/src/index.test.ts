@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { describe, it, expect } from 'vitest'
 import {
@@ -32,6 +34,16 @@ async function runTransform(
 }
 
 describe('@loadable-vite/plugin — transformLoadable', () => {
+  describe('fast-path skip', () => {
+    it('returns null without parsing files that do not reference loadable/lazy/#__LOADABLE__', async () => {
+      const result = await transformLoadable('export const answer = 42\n', {
+        id: IMPORTER,
+        root: ROOT,
+      })
+      expect(result).toBeNull()
+    })
+  })
+
   describe('simple import (browser mode)', () => {
     it('should work with static template literal', async () => {
       const result = await runTransform(`
@@ -331,5 +343,53 @@ describe('@loadable-vite/plugin — Vite 8 plugin hooks', () => {
       { command: 'build', mode: 'production', isSsrBuild: false },
     )
     expect(patch).toBeUndefined()
+  })
+
+  it('respects custom manifest filename string option', () => {
+    const plugin = loadableVitePlugin({ manifest: 'custom-manifest.json' })
+    const configHook = typeof plugin.config === 'function' ? plugin.config : plugin.config?.handler
+    const patch = configHook?.call(
+      {} as never,
+      { build: {} },
+      { command: 'build', mode: 'production', isSsrBuild: false },
+    )
+    expect(patch).toMatchObject({
+      build: { manifest: 'custom-manifest.json' },
+    })
+  })
+
+  it('copies generated manifest.json to manifestOutput in writeBundle', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'loadable-vite-manifest-'))
+    try {
+      const outDir = path.join(tmpDir, 'client')
+      const manifestSrc = path.join(outDir, '.vite', 'manifest.json')
+      const manifestDest = path.join(tmpDir, 'server', 'manifest.json')
+      await fs.mkdir(path.dirname(manifestSrc), { recursive: true })
+      await fs.writeFile(manifestSrc, '{"src/main.tsx":{"file":"assets/main.js","isEntry":true}}')
+
+      const plugin = loadableVitePlugin({ manifestOutput: manifestDest })
+      const configResolved =
+        typeof plugin.configResolved === 'function'
+          ? plugin.configResolved
+          : plugin.configResolved?.handler
+      configResolved?.call(
+        {} as never,
+        {
+          root: tmpDir,
+          build: { outDir, manifest: true, ssr: false },
+        } as never,
+      )
+
+      const writeBundle =
+        typeof plugin.writeBundle === 'function'
+          ? plugin.writeBundle
+          : plugin.writeBundle?.handler
+      await writeBundle?.call({} as never, { dir: outDir } as never, {} as never)
+
+      const copied = await fs.readFile(manifestDest, 'utf8')
+      expect(copied).toContain('"src/main.tsx"')
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true })
+    }
   })
 })

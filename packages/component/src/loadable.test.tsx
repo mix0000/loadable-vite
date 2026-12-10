@@ -401,6 +401,15 @@ describe('#loadable.lib', () => {
     await waitFor(() => expect(container).toHaveTextContent('loaded'))
     expect(renderFn).toHaveBeenCalledWith(library)
   })
+
+  it('forwards loaded library via ref', async () => {
+    const library = { it: 'is', a: 'lib' }
+    const load = vi.fn().mockResolvedValue(library)
+    const Lib = loadable.lib<typeof library>(load)
+    const ref = React.createRef<typeof library>()
+    render(<Lib ref={ref} />)
+    await waitFor(() => expect(ref.current).toBe(library))
+  })
 })
 
 describe('#lazy.lib', () => {
