@@ -1,0 +1,335 @@
+import path from 'node:path'
+import { describe, it, expect } from 'vitest'
+import {
+  loadableVitePlugin,
+  transformLoadable,
+  type TransformLoadableOptions,
+} from './index.js'
+
+const ROOT = '/project'
+const IMPORTER = '/project/src/App.tsx'
+
+async function runTransform(
+  code: string,
+  options: Partial<TransformLoadableOptions> = {},
+): Promise<string> {
+  const result = await transformLoadable(code, {
+    id: IMPORTER,
+    root: ROOT,
+    ssr: false,
+    resolveImport: (specifier, importer) => {
+      if (specifier.startsWith('.')) {
+        const resolved = path.posix.resolve(path.posix.dirname(importer), specifier)
+        return resolved.endsWith('.tsx') || resolved.endsWith('.ts') || resolved.endsWith('.js')
+          ? resolved
+          : `${resolved}.tsx`
+      }
+      return specifier
+    },
+    ...options,
+  })
+  return result ? result.code : code
+}
+
+describe('@loadable-vite/plugin — transformLoadable', () => {
+  describe('simple import (browser mode)', () => {
+    it('should work with static template literal', async () => {
+      const result = await runTransform(`
+        import loadable from '@loadable-vite/component'
+        loadable(() => import(\`./ModA\`))
+      `)
+
+      expect(result).toContain('id: "src/ModA.tsx"')
+      expect(result).toContain('requireAsync: () => import(`./ModA`)')
+      expect(result).toContain('chunkName')
+      expect(result).toContain('resolve')
+    })
+
+    it('should work with lazy if imported from @loadable-vite/component', async () => {
+      const result = await runTransform(`
+        import { lazy } from '@loadable-vite/component'
+        lazy(() => import(\`./ModA\`))
+      `)
+
+      expect(result).toContain('id: "src/ModA.tsx"')
+      expect(result).toContain('requireAsync: () => import(`./ModA`)')
+    })
+
+    it('should not transform lazy if imported from react', async () => {
+      const source = `
+        import React, { lazy } from 'react'
+        lazy(() => import(\`./ModA\`))
+      `
+      const result = await runTransform(source)
+
+      expect(result).toBe(source)
+    })
+
+    it('should work with renamed default specifier', async () => {
+      const result = await runTransform(`
+        import renamedLoadable from '@loadable-vite/component'
+        renamedLoadable(() => import('./ModA'))
+      `)
+
+      expect(result).toContain('renamedLoadable({')
+      expect(result).toContain('id: "src/ModA.tsx"')
+    })
+
+    it('should work with renamed lazy specifier', async () => {
+      const result = await runTransform(`
+        import { lazy as renamedLazy } from '@loadable-vite/component'
+        renamedLazy(() => import('./ModA'))
+      `)
+
+      expect(result).toContain('renamedLazy({')
+      expect(result).toContain('id: "src/ModA.tsx"')
+    })
+
+    it('should work with static + concatenation', async () => {
+      const result = await runTransform(`
+        import loadable from '@loadable-vite/component'
+        loadable(() => import('./Mod' + 'A'))
+      `)
+
+      expect(result).toContain('id: "src/ModA.tsx"')
+      expect(result).toContain("requireAsync: () => import('./Mod' + 'A')")
+    })
+
+    it('should normalize relative paths into POSIX project-relative manifest keys', async () => {
+      const result = await runTransform(
+        `
+        import loadable from '@loadable-vite/component'
+        loadable(() => import('../foo/bar'))
+      `,
+        { id: '/project/src/pages/Home.tsx' },
+      )
+
+      expect(result).toContain('id: "src/foo/bar.tsx"')
+    })
+
+    it('should tolerate legacy webpack magic comments without breaking', async () => {
+      const result = await runTransform(`
+        import loadable from '@loadable-vite/component'
+        loadable(() => import(/* webpackPrefetch: true, webpackChunkName: "ChunkA" */ './ModA'))
+      `)
+
+      expect(result).toContain('id: "src/ModA.tsx"')
+      expect(result).toContain("import(/* webpackPrefetch: true, webpackChunkName: \"ChunkA\" */ './ModA')")
+    })
+
+    it('should preserve resolveComponent and other loadable options', async () => {
+      const result = await runTransform(`
+        import loadable from '@loadable-vite/component'
+        export const Alerts = loadable(() => import('./Alerts'), {
+          resolveComponent: m => m.Alerts,
+        })
+      `)
+
+      expect(result).toContain('id: "src/Alerts.tsx"')
+      expect(result).toContain('resolveComponent: m => m.Alerts')
+    })
+
+    it('should work with a complex promise wrapper around import()', async () => {
+      const result = await runTransform(`
+        import loadable from '@loadable-vite/component'
+        loadable(() => timeout(import('./ModA'), 2000))
+      `)
+
+      expect(result).toContain('id: "src/ModA.tsx"')
+      expect(result).toContain("requireAsync: () => timeout(import('./ModA'), 2000)")
+    })
+  })
+
+  describe('SSR mode (sync static import hoisting)', () => {
+    it('hoists static namespace import and emits requireSync / isReady for single-bundle SSR', async () => {
+      const result = await runTransform(
+        `
+        import loadable from '@loadable-vite/component'
+        export const ModA = loadable(() => import('./ModA'), {
+          resolveComponent: m => m.ModA,
+        })
+      `,
+        { ssr: true },
+      )
+
+      expect(result).toContain('import * as __loadable_0 from "./ModA"')
+      expect(result).toContain('id: "src/ModA.tsx"')
+      expect(result).toContain('requireSync()')
+      expect(result).toContain('return __loadable_0')
+      expect(result).toContain('isReady()')
+      expect(result).toContain('resolveComponent: m => m.ModA')
+    })
+
+    it('hoists distinct static imports when a file contains multiple loadable() calls', async () => {
+      const result = await runTransform(
+        `
+        import loadable from '@loadable-vite/component'
+        export const ModA = loadable(() => import('./ModA'))
+        export const ModB = loadable(() => import('./ModB'))
+      `,
+        { ssr: true },
+      )
+
+      expect(result).toContain('import * as __loadable_0 from "./ModA"')
+      expect(result).toContain('import * as __loadable_1 from "./ModB"')
+      expect(result).toContain('id: "src/ModA.tsx"')
+      expect(result).toContain('id: "src/ModB.tsx"')
+    })
+  })
+
+  describe('aggressive dynamic template imports (deferred from v1)', () => {
+    it.todo('should work with destructuration: loadable(({ foo }) => import(`./${foo}`))')
+    it.todo('should support simple dynamic request: loadable(props => import(`./${props.foo}`))')
+    it.todo('should support complex dynamic request: loadable(props => import(`./dir/${props.foo}/test`))')
+    it.todo('should support destructuring in complex request: loadable(({ foo }) => import(`./dir/${foo}/test`))')
+  })
+
+  describe('loadable.lib', () => {
+    it('should transform loadable.lib calls', async () => {
+      const result = await runTransform(`
+        import loadable from '@loadable-vite/component'
+        loadable.lib(() => import('moment'))
+      `)
+
+      expect(result).toContain('loadable.lib({')
+      expect(result).toContain('id: "moment"')
+      expect(result).toContain("requireAsync: () => import('moment')")
+    })
+  })
+
+  describe('custom signatures', () => {
+    it('should match custom default signature', async () => {
+      const result = await runTransform(
+        `
+        import myLoadable from 'myLoadablePackage'
+        myLoadable(() => import('./ModA'))
+      `,
+        { signatures: [{ name: 'default', from: 'myLoadablePackage' }] },
+      )
+
+      expect(result).toContain('myLoadable({')
+      expect(result).toContain('id: "src/ModA.tsx"')
+    })
+
+    it('should match custom named signature', async () => {
+      const result = await runTransform(
+        `
+        import { myLoadable } from 'myLoadablePackage'
+        myLoadable(() => import('./ModA'))
+      `,
+        { signatures: [{ name: 'myLoadable', from: 'myLoadablePackage' }] },
+      )
+
+      expect(result).toContain('myLoadable({')
+      expect(result).toContain('id: "src/ModA.tsx"')
+    })
+
+    it('named signature should not match default import', async () => {
+      const source = `
+        import myLoadable from 'myLoadablePackage'
+        myLoadable(() => import('./ModA'))
+      `
+      const result = await runTransform(source, {
+        signatures: [{ name: 'myLoadable', from: 'myLoadablePackage' }],
+      })
+
+      expect(result).toBe(source)
+    })
+
+    it('should not match undeclared specifiers', async () => {
+      const source = `
+        import myLoadable from 'myLoadablePackage'
+        myLoadable(() => import('./ModA'))
+      `
+      const result = await runTransform(source)
+
+      expect(result).toBe(source)
+    })
+  })
+
+  describe('Magic comment /* #__LOADABLE__ */', () => {
+    it('should transform shorthand object methods', async () => {
+      const result = await runTransform(`
+        const obj = {
+          /* #__LOADABLE__ */
+          load() {
+            return import('moment')
+          }
+        }
+      `)
+
+      expect(result).toContain('id: "moment"')
+      expect(result).toContain("import('moment')")
+      expect(result).not.toContain('#__LOADABLE__')
+    })
+
+    it('should transform arrow functions', async () => {
+      const result = await runTransform(`
+        const load = /* #__LOADABLE__ */ () => import('moment')
+      `)
+
+      expect(result).toContain('id: "moment"')
+      expect(result).toContain("requireAsync: () => import('moment')")
+      expect(result).not.toContain('#__LOADABLE__')
+    })
+
+    it('should transform function expressions', async () => {
+      const result = await runTransform(`
+        const load = /* #__LOADABLE__ */ function () {
+          return import('moment')
+        }
+      `)
+
+      expect(result).toContain('id: "moment"')
+      expect(result).toContain("import('moment')")
+      expect(result).not.toContain('#__LOADABLE__')
+    })
+
+    it('should remove only #__LOADABLE__ comment and preserve other comments', async () => {
+      const result = await runTransform(`
+        const load = /* #__LOADABLE__ */ /* IMPORTANT! */ () => import('moment')
+      `)
+
+      expect(result).toContain('/* IMPORTANT! */')
+      expect(result).not.toContain('#__LOADABLE__')
+      expect(result).toContain('id: "moment"')
+    })
+  })
+})
+
+describe('@loadable-vite/plugin — Vite 8 plugin hooks', () => {
+  it('enables build.manifest automatically on client builds unless disabled', () => {
+    const plugin = loadableVitePlugin()
+    expect(plugin.name).toBe('loadable-vite')
+
+    const configHook = typeof plugin.config === 'function' ? plugin.config : plugin.config?.handler
+    expect(configHook).toBeTypeOf('function')
+
+    const clientPatch = configHook?.call(
+      {} as never,
+      { build: {} },
+      { command: 'build', mode: 'production', isSsrBuild: false },
+    )
+    expect(clientPatch).toMatchObject({
+      build: { manifest: true },
+    })
+
+    const ssrPatch = configHook?.call(
+      {} as never,
+      { build: { ssr: true } },
+      { command: 'build', mode: 'production', isSsrBuild: true },
+    )
+    expect(ssrPatch).toBeUndefined()
+  })
+
+  it('respects manifest: false option', () => {
+    const plugin = loadableVitePlugin({ manifest: false })
+    const configHook = typeof plugin.config === 'function' ? plugin.config : plugin.config?.handler
+    const patch = configHook?.call(
+      {} as never,
+      { build: {} },
+      { command: 'build', mode: 'production', isSsrBuild: false },
+    )
+    expect(patch).toBeUndefined()
+  })
+})

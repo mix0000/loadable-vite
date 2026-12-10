@@ -1,0 +1,16 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "paths": {
+      "@loadable-vite/component": ["./packages/component/src/index.ts"],
+      "@loadable-vite/server": ["./packages/server/src/index.ts"],
+      "@loadable-vite/plugin": ["./packages/plugin/src/index.ts"]
+    }
+  },
+  "include": [
+    "packages/*/src/**/*.ts",
+    "packages/*/src/**/*.tsx",
+    "vitest.config.ts"
+  ]
+}

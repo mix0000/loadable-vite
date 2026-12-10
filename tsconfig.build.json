@@ -1,0 +1,8 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/component" },
+    { "path": "./packages/server" },
+    { "path": "./packages/plugin" }
+  ]
+}

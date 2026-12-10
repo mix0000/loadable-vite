@@ -1,0 +1,41 @@
+{
+  "_vendor.js": {
+    "file": "assets/vendor.js",
+    "name": "vendor",
+    "css": ["assets/vendor.css"]
+  },
+  "src/main.tsx": {
+    "file": "assets/main.js",
+    "name": "main",
+    "src": "src/main.tsx",
+    "isEntry": true,
+    "imports": ["_vendor.js"],
+    "dynamicImports": [
+      "src/letters/A.tsx",
+      "src/letters/B.tsx",
+      "src/letters/E.tsx"
+    ],
+    "css": ["assets/main.css"]
+  },
+  "src/letters/A.tsx": {
+    "file": "assets/letters-A.js",
+    "name": "letters-A",
+    "src": "src/letters/A.tsx",
+    "isDynamicEntry": true,
+    "imports": ["_vendor.js"],
+    "css": ["assets/letters-A.css"]
+  },
+  "src/letters/B.tsx": {
+    "file": "assets/letters-B.js",
+    "name": "letters-B",
+    "src": "src/letters/B.tsx",
+    "isDynamicEntry": true
+  },
+  "src/letters/E.tsx": {
+    "file": "assets/letters-E.js?param",
+    "name": "letters-E",
+    "src": "src/letters/E.tsx",
+    "isDynamicEntry": true,
+    "css": ["assets/letters-E.css?param"]
+  }
+}
