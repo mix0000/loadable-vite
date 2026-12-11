@@ -485,3 +485,150 @@ describe('ChunkExtractor', () => {
     })
   })
 })
+
+describe('#edge cases', () => {
+  const createExtractor = (): ChunkExtractor =>
+    new ChunkExtractor({
+      manifest: typedManifest,
+      entrypoints: 'src/main.tsx',
+      publicPath: '/dist/',
+      outputPath: distDir,
+    })
+
+  it('should throw an invariant error when no manifest is provided', () => {
+    expect(() => new ChunkExtractor()).toThrowError(
+      /ChunkExtractor requires manifest, manifestFile, stats, or statsFile/,
+    )
+  })
+
+  it('should handle circular imports without infinite recursion and deduplicate assets', () => {
+    const circularManifest: ViteManifest = {
+      'src/entry.tsx': {
+        file: 'assets/entry.js',
+        name: 'entry',
+        src: 'src/entry.tsx',
+        isEntry: true,
+        imports: ['src/a.tsx'],
+      },
+      'src/a.tsx': {
+        file: 'assets/a.js',
+        name: 'a',
+        src: 'src/a.tsx',
+        imports: ['src/b.tsx'],
+      },
+      'src/b.tsx': {
+        file: 'assets/b.js',
+        name: 'b',
+        src: 'src/b.tsx',
+        imports: ['src/a.tsx', 'src/entry.tsx'],
+      },
+    }
+
+    const circularExtractor = new ChunkExtractor({
+      manifest: circularManifest,
+      entrypoints: ['src/entry.tsx', 'src/a.tsx'],
+      publicPath: '/',
+    })
+
+    const scripts = circularExtractor.getMainAssets('script')
+    expect(scripts.map(asset => asset.url)).toEqual([
+      '/assets/b.js',
+      '/assets/a.js',
+      '/assets/entry.js',
+    ])
+    expect(new Set(scripts.map(asset => asset.url)).size).toBe(scripts.length)
+  })
+
+  it('should skip missing or inlined chunks while preserving required chunk ids', () => {
+    const partialManifest: ViteManifest = {
+      'src/main.tsx': {
+        file: 'assets/main.js',
+        name: 'main',
+        src: 'src/main.tsx',
+        isEntry: true,
+      },
+      'src/inline.tsx': {
+        file: '',
+        name: 'inline',
+        src: 'src/inline.tsx',
+        isDynamicEntry: true,
+      },
+    }
+
+    const partialExtractor = new ChunkExtractor({
+      manifest: partialManifest,
+      entrypoints: 'src/main.tsx',
+      publicPath: '/dist/',
+      outputPath: distDir,
+    })
+
+    partialExtractor.addChunk('src/inline.tsx')
+    partialExtractor.addChunk('src/missing.tsx')
+
+    expect(partialExtractor.getScriptTags()).toBe(
+      [
+        '<script id="__LOADABLE_REQUIRED_CHUNKS__" type="application/json">["src/inline.tsx","src/missing.tsx"]</script>',
+        '<script type="module" data-chunk="src/main.tsx" src="/dist/assets/main.js"></script>',
+      ].join('\n'),
+    )
+    expect(partialExtractor.getStyleTags()).toBe('')
+    expect(partialExtractor.getLinkTags()).toBe(
+      '<link data-chunk="src/main.tsx" rel="modulepreload" href="/dist/assets/main.js">',
+    )
+  })
+
+  it('should infer outputPath from a manifestFile inside .vite', () => {
+    const nestedManifestFile = path.resolve(distDir, '.vite', 'manifest.json')
+    const viteExtractor = new ChunkExtractor({
+      manifestFile: nestedManifestFile,
+      inputFileSystem: {
+        readFileSync: vi.fn(() => JSON.stringify(typedManifest)),
+        readFile: vi.fn(),
+      },
+    })
+
+    expect(viteExtractor.outputPath).toBe(distDir)
+    expect(viteExtractor.getEntrypointPath()).toBe(path.join(distDir, 'assets/main.js'))
+  })
+
+  it('should preserve required JSON type and module script type with a type extraProp', () => {
+    const edgeExtractor = createExtractor()
+    const html = renderToStaticMarkup(<>{edgeExtractor.getScriptElements({ type: 'module' })}</>)
+
+    expect(html).toContain(
+      '<script id="__LOADABLE_REQUIRED_CHUNKS__" type="application/json">[]</script>',
+    )
+    expect(html).toContain(
+      '<script type="module" data-chunk="src/main.tsx" src="/dist/assets/main.js"></script>',
+    )
+    expect(html).not.toContain('type="module" type="module"')
+  })
+
+  it('should render boolean true and omit false or undefined extraProps in HTML tags', () => {
+    const edgeExtractor = createExtractor()
+    const scriptTags = edgeExtractor.getScriptTags({
+      'data-enabled': true,
+      'data-auto': false,
+      nonce: undefined,
+    })
+    expect(scriptTags).toContain(
+      '<script id="__LOADABLE_REQUIRED_CHUNKS__" type="application/json" data-enabled>[]</script>',
+    )
+    expect(scriptTags).toContain(
+      '<script type="module" data-chunk="src/main.tsx" src="/dist/assets/main.js" data-enabled></script>',
+    )
+    expect(scriptTags).not.toContain('data-auto')
+    expect(scriptTags).not.toContain('nonce')
+
+    const styleTags = edgeExtractor.getStyleTags({ 'data-enabled': true, 'data-auto': false })
+    expect(styleTags).toContain('/dist/assets/vendor.css" data-enabled>')
+    expect(styleTags).not.toContain('data-auto')
+  })
+
+  it('should throw an invariant error when entrypoint is missing from the manifest', () => {
+    const edgeExtractor = createExtractor()
+    expect(() => edgeExtractor.getEntrypointPath('src/unknown.tsx')).toThrowError(
+      /asset not found for entrypoint "src\/unknown.tsx"/,
+    )
+  })
+})
