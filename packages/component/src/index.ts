@@ -1,4 +1,5 @@
-import type * as React from 'react'
+import React from 'react'
+import { createLoadable, defaultResolveComponent } from './createLoadable.js'
 
 export {
   __SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED,
@@ -45,12 +46,6 @@ export interface Options<Props, Module = DefaultComponent<Props>>
 export interface OptionsWithResolver<Props, Module = DefaultComponent<Props>>
   extends OptionsWithoutResolver<Props> {
   resolveComponent: ComponentResolver<Props, Module>
-}
-
-export interface LoadableReadyOptions {
-  namespace?: string | undefined
-  /** @deprecated Webpack-only option retained for 1:1 API compatibility; ignored in Vite. */
-  chunkLoadingGlobal?: string | undefined
 }
 
 export interface LoadableComponentMethods<Props> {
@@ -119,30 +114,35 @@ export interface LazyFn {
   ) => LoadableLibrary<Module, Props>
 }
 
-const loadableImpl = (() => {
-  throw new Error('Not implemented: loadable')
-}) as unknown as LoadableFn
+const { loadable: loadableComp, lazy: lazyComp } = createLoadable({
+  defaultResolveComponent,
+  render: ({ result: Component, props }) => React.createElement(Component, props),
+})
 
-loadableImpl.lib = () => {
-  throw new Error('Not implemented: loadable.lib')
-}
+const { loadable: loadableLib, lazy: lazyLib } = createLoadable({
+  onLoad: (result, props) => {
+    if (result && props.forwardedRef) {
+      if (typeof props.forwardedRef === 'function') {
+        props.forwardedRef(result)
+      } else {
+        props.forwardedRef.current = result
+      }
+    }
+  },
+  render: ({ result, props }) => {
+    if (props.children) {
+      return props.children(result)
+    }
+    return null
+  },
+})
 
-const lazyImpl = (() => {
-  throw new Error('Not implemented: lazy')
-}) as unknown as LazyFn
+loadableComp.lib = loadableLib
+lazyComp.lib = lazyLib
 
-lazyImpl.lib = () => {
-  throw new Error('Not implemented: lazy.lib')
-}
+export const loadable: LoadableFn = loadableComp as unknown as LoadableFn
+export const lazy: LazyFn = lazyComp as unknown as LazyFn
 
-export const loadable: LoadableFn = loadableImpl
-export const lazy: LazyFn = lazyImpl
-
-export function loadableReady(
-  _done?: () => any,
-  _options?: LoadableReadyOptions,
-): Promise<void> {
-  throw new Error('Not implemented: loadableReady')
-}
+export { loadableReady, type LoadableReadyOptions } from './loadableReady.js'
 
 export default loadable

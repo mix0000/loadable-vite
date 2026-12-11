@@ -1,4 +1,5 @@
 import React from 'react'
+import { resetRegistryForTesting } from './registry.js'
 
 export interface ChunkExtractorLike {
   addChunk(chunk: string): void
@@ -19,11 +20,13 @@ export function invariant(condition: unknown, message: string): asserts conditio
   throw error
 }
 
+export function warn(message: string): void {
+  console.warn(`loadable: ${message}`)
+}
+
 export const __SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED = Object.freeze({
   Context,
   getRequiredChunkKey,
   invariant,
-  resetRegistryForTesting(): void {
-    throw new Error('Not implemented: resetRegistryForTesting')
-  },
+  resetRegistryForTesting,
 })

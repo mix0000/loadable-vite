@@ -272,6 +272,52 @@ describe('#loadable', () => {
 
     await waitFor(() => expect(container).toHaveTextContent('loaded'))
   })
+
+  it('routes synchronous resolveComponent errors to Error Boundary', async () => {
+    const load = vi.fn().mockResolvedValue({ exported: () => 'ok' })
+    const Component = loadable(load, {
+      resolveComponent: () => {
+        throw new Error('resolve boom')
+      },
+    })
+    const { container } = render(
+      <Catch>
+        <Component />
+      </Catch>,
+    )
+
+    await waitFor(() => expect(container).toHaveTextContent('error'))
+  })
+
+  it('ignores stale async resolution when cacheKey changes before previous load settles', async () => {
+    const createDeferred = <T,>() => {
+      let resolve!: (value: T) => void
+      const promise = new Promise<T>(res => {
+        resolve = res
+      })
+      return { promise, resolve }
+    }
+    const deferredA = createDeferred<{ default: () => string }>()
+    const deferredB = createDeferred<{ default: () => string }>()
+    const load = vi.fn(({ name }: { name: string }) =>
+      name === 'A' ? deferredA.promise : deferredB.promise,
+    )
+    const Component = loadable<{ name: string }>(load, {
+      cacheKey: ({ name }) => name,
+    })
+
+    const { container, rerender } = render(<Component name="A" />)
+    rerender(<Component name="B" />)
+
+    deferredB.resolve({ default: () => 'B' })
+    await waitFor(() => expect(container).toHaveTextContent('B'))
+
+    deferredA.resolve({ default: () => 'A' })
+    await Promise.resolve()
+    await new Promise(resolve => setTimeout(resolve, 10))
+
+    expect(container).toHaveTextContent('B')
+  })
 })
 
 describe('#lazy', () => {
