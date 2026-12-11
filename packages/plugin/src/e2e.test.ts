@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { JSDOM } from 'jsdom'
 import { build } from 'vite'
-import { describe, it, expect, afterEach } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { loadableVitePlugin } from './index.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -19,174 +19,661 @@ afterEach(async () => {
   }
 })
 
-describe('@loadable-vite E2E — Vite 8 client + SSR build + hydration', () => {
-  it('builds a real Vite 8 app with nested lazy components, extracts manifest assets, renders SSR, and hydrates with 0 errors', async () => {
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'loadable-vite-e2e-'))
-    tempDirs.push(tmpDir)
+interface ViteManifestChunk {
+  file: string
+  css?: string[]
+  isEntry?: boolean
+  isDynamicEntry?: boolean
+  imports?: string[]
+  dynamicImports?: string[]
+}
 
-    const srcDir = path.join(tmpDir, 'src')
-    await fs.mkdir(srcDir, { recursive: true })
+type ViteManifest = Record<string, ViteManifestChunk>
 
-    await fs.writeFile(
-      path.join(srcDir, 'child.css'),
-      '.child-box { color: green; }\n',
-    )
-    await fs.writeFile(
-      path.join(srcDir, 'Child.tsx'),
-      `import './child.css'
-export function Child({ label }: { label: string }) {
-  return <span className="child-box">{label}</span>
+interface FixtureApp {
+  tmpDir: string
+  clientOutDir: string
+  ssrOutDir: string
+  manifestCopyPath: string
+  manifestJson: ViteManifest
+  clientEntryFile: string
+  ssrEntryFile: string
+}
+
+interface RenderOptions {
+  namespace?: string
+  publicPath?: string
+}
+
+interface RenderedResult {
+  html: string
+  earlyMainScripts: string[]
+  chunks: string[]
+  styleTags: string
+  scriptTags: string
+  linkTags: string
+}
+
+interface SsrEntry {
+  renderSync(manifestFile: string, options?: RenderOptions): RenderedResult
+  renderStream(manifestFile: string, options?: RenderOptions): Promise<RenderedResult>
+}
+
+interface ClientRoot {
+  unmount(): void
+}
+
+interface ClientEntry {
+  mount(
+    container: HTMLElement,
+    options?: {
+      namespace?: string
+      onRecoverableError?: (error: unknown) => void
+    },
+  ): Promise<ClientRoot>
+}
+
+const FIXTURE_FILES: Record<string, string> = {
+  'shared.css': `.shared-theme { font-family: sans-serif; }\n`,
+  'shared.ts': `import './shared.css'
+export const SHARED_PREFIX = 'AggreGate'
+`,
+  'app.css': `.app-shell { padding: 8px; }\n`,
+  'mathLib.ts': `export function add(a: number, b: number): number {
+  return a + b
 }
 `,
-    )
-    await fs.writeFile(
-      path.join(srcDir, 'Parent.tsx'),
-      `import loadable from '@loadable-vite/component'
+  'leaf.css': `.leaf-box { color: green; }\n`,
+  'Leaf.tsx': `import { useState } from 'react'
+import loadable from '@loadable-vite/component'
+import './leaf.css'
+
+const MathLib = loadable.lib(() => import('./mathLib'))
+
+export default function Leaf({ label }: { label: string }) {
+  const [count, setCount] = useState(0)
+  return (
+    <div className="leaf-box">
+      <span data-testid="leaf-label">{label}</span>
+      <MathLib>{lib => <span data-testid="lib-sum">{lib.add(2, 3)}</span>}</MathLib>
+      <button
+        type="button"
+        data-testid="counter-btn"
+        onClick={() => setCount(c => c + 1)}
+      >
+        Count: {count}
+      </button>
+    </div>
+  )
+}
+`,
+  'child.css': `.child-box { border: 1px solid blue; }\n`,
+  'Child.tsx': `import loadable from '@loadable-vite/component'
+import './child.css'
+
+const Leaf = loadable(() => import('./Leaf'))
+
+export function Child({ label }: { label: string }) {
+  return (
+    <section className="child-box">
+      <Leaf label={label} />
+    </section>
+  )
+}
+`,
+  'parent.css': `.parent-box { margin: 4px; }\n`,
+  'Parent.tsx': `import loadable from '@loadable-vite/component'
+import { SHARED_PREFIX } from './shared'
+import './parent.css'
+
 const Child = loadable(() => import('./Child'), {
   resolveComponent: m => m.Child,
 })
+
 export default function Parent() {
   return (
-    <div data-testid="parent">
+    <div data-testid="parent" className="parent-box">
+      <span data-testid="shared-prefix">{SHARED_PREFIX}</span>
       <Child label="Nested OK" />
     </div>
   )
 }
 `,
-    )
-    await fs.writeFile(
-      path.join(srcDir, 'App.tsx'),
-      `import loadable from '@loadable-vite/component'
+  'client-only.css': `.client-only { color: purple; }\n`,
+  'ClientOnly.tsx': `import './client-only.css'
+
+export default function ClientOnly() {
+  return (
+    <span data-testid="client-only" className="client-only">
+      Client Only Loaded
+    </span>
+  )
+}
+`,
+  'App.tsx': `import loadable from '@loadable-vite/component'
+import { SHARED_PREFIX } from './shared'
+import './app.css'
+
 const Parent = loadable(() => import('./Parent'))
+const ClientOnly = loadable(() => import('./ClientOnly'), {
+  ssr: false,
+  fallback: <span data-testid="client-fallback">Client Loading...</span>,
+})
+
 export function App() {
   return (
-    <main>
+    <main className="app-shell" data-prefix={SHARED_PREFIX}>
       <Parent />
+      <ClientOnly />
     </main>
   )
 }
 `,
-    )
-    await fs.writeFile(
-      path.join(srcDir, 'entry-client.tsx'),
-      `import { hydrateRoot } from 'react-dom/client'
+  'entry-client.tsx': `import { hydrateRoot } from 'react-dom/client'
 import { loadableReady } from '@loadable-vite/component'
 import { App } from './App'
 
-export async function mount(
-  container: HTMLElement,
-  onRecoverableError?: (error: unknown) => void,
-) {
-  await loadableReady()
-  return hydrateRoot(container, <App />, { onRecoverableError })
+export interface MountOptions {
+  namespace?: string
+  onRecoverableError?: (error: unknown) => void
+}
+
+export async function mount(container: HTMLElement, options: MountOptions = {}) {
+  await loadableReady(undefined, { namespace: options.namespace })
+  return hydrateRoot(container, <App />, {
+    onRecoverableError: options.onRecoverableError,
+  })
 }
 `,
-    )
-    await fs.writeFile(
-      path.join(srcDir, 'entry-server.tsx'),
-      `import { renderToString } from 'react-dom/server'
+  'entry-server.tsx': `import { PassThrough } from 'node:stream'
+import { renderToPipeableStream, renderToString } from 'react-dom/server'
 import { ChunkExtractor } from '@loadable-vite/server'
 import { App } from './App'
 
-export function render(manifestFile: string) {
+export interface RenderOptions {
+  namespace?: string
+  publicPath?: string
+}
+
+export function renderSync(manifestFile: string, options: RenderOptions = {}) {
   const extractor = new ChunkExtractor({
     manifestFile,
     entrypoints: 'src/entry-client.tsx',
-    publicPath: '/assets/',
+    publicPath: options.publicPath ?? '/',
+    namespace: options.namespace,
   })
+  const earlyMainScripts = extractor.getMainAssets('script').map(a => a.url)
   const html = renderToString(extractor.collectChunks(<App />))
   return {
     html,
+    earlyMainScripts,
     chunks: extractor.chunks,
     styleTags: extractor.getStyleTags(),
-    scriptTags: extractor.getScriptTags(),
+    scriptTags: extractor.getScriptTags({ type: 'module' }),
     linkTags: extractor.getLinkTags(),
   }
 }
+
+export function renderStream(manifestFile: string, options: RenderOptions = {}) {
+  const extractor = new ChunkExtractor({
+    manifestFile,
+    entrypoints: 'src/entry-client.tsx',
+    publicPath: options.publicPath ?? '/',
+    namespace: options.namespace,
+  })
+  const earlyMainScripts = extractor.getMainAssets('script').map(a => a.url)
+  const jsx = extractor.collectChunks(<App />)
+
+  return new Promise<{
+    html: string
+    earlyMainScripts: string[]
+    chunks: string[]
+    styleTags: string
+    scriptTags: string
+    linkTags: string
+  }>((resolve, reject) => {
+    const stream = new PassThrough()
+    let html = ''
+    let styleTags = ''
+    let scriptTags = ''
+    let linkTags = ''
+
+    stream.on('data', chunk => {
+      html += chunk.toString('utf8')
+    })
+    stream.on('end', () => {
+      resolve({
+        html,
+        earlyMainScripts,
+        chunks: extractor.chunks,
+        styleTags,
+        scriptTags,
+        linkTags,
+      })
+    })
+    stream.on('error', reject)
+
+    const { pipe } = renderToPipeableStream(jsx, {
+      onShellReady() {
+        styleTags = extractor.getStyleTags()
+        scriptTags = extractor.getScriptTags({ type: 'module' })
+        linkTags = extractor.getLinkTags()
+        pipe(stream)
+      },
+      onShellError: reject,
+      onError: reject,
+    })
+  })
+}
 `,
-    )
+}
 
-    const clientOutDir = path.join(tmpDir, 'dist/client')
-    const ssrOutDir = path.join(tmpDir, 'dist/server')
-    const manifestCopyPath = path.join(ssrOutDir, 'manifest.json')
+async function buildFixtureApp(): Promise<FixtureApp> {
+  const tmpDir = await fs.realpath(
+    await fs.mkdtemp(path.join(os.tmpdir(), 'loadable-vite-e2e-')),
+  )
+  tempDirs.push(tmpDir)
 
-    const sharedAlias = {
-      '@loadable-vite/component': path.resolve(repoRoot, 'packages/component/src/index.ts'),
-      '@loadable-vite/server': path.resolve(repoRoot, 'packages/server/src/index.ts'),
-      react: path.resolve(repoRoot, 'node_modules/react'),
-      'react-dom': path.resolve(repoRoot, 'node_modules/react-dom'),
+  const srcDir = path.join(tmpDir, 'src')
+  await fs.mkdir(srcDir, { recursive: true })
+  await fs.writeFile(path.join(tmpDir, 'package.json'), `${JSON.stringify({ type: 'module' }, null, 2)}\n`)
+
+  await Promise.all(
+    Object.entries(FIXTURE_FILES).map(([fileName, content]) =>
+      fs.writeFile(path.join(srcDir, fileName), content),
+    ),
+  )
+
+  const clientOutDir = path.join(tmpDir, 'dist/client')
+  const ssrOutDir = path.join(tmpDir, 'dist/server')
+  // Keep the manifest copy OUTSIDE ssrOutDir: the SSR build empties its outDir.
+  const manifestCopyPath = path.join(tmpDir, 'dist/loadable-manifest.json')
+
+  const sharedAlias = {
+    '@loadable-vite/component': path.resolve(repoRoot, 'packages/component/src/index.ts'),
+    '@loadable-vite/server': path.resolve(repoRoot, 'packages/server/src/index.ts'),
+    react: path.resolve(repoRoot, 'node_modules/react'),
+    'react-dom': path.resolve(repoRoot, 'node_modules/react-dom'),
+  }
+
+  // Real Vite 8 client build (modulePreload left at its real default).
+  await build({
+    root: tmpDir,
+    logLevel: 'silent',
+    resolve: { alias: sharedAlias },
+    plugins: [loadableVitePlugin({ manifestOutput: manifestCopyPath })],
+    build: {
+      outDir: clientOutDir,
+      rolldownOptions: {
+        input: path.join(srcDir, 'entry-client.tsx'),
+        preserveEntrySignatures: 'exports-only',
+      },
+    },
+  })
+
+  // Real Vite 8 SSR build, bundled so Node resolves all deps from the temp project.
+  await build({
+    root: tmpDir,
+    logLevel: 'silent',
+    resolve: { alias: sharedAlias },
+    ssr: { noExternal: true },
+    plugins: [loadableVitePlugin()],
+    build: {
+      ssr: path.join(srcDir, 'entry-server.tsx'),
+      outDir: ssrOutDir,
+    },
+  })
+
+  const manifestJson = JSON.parse(
+    await fs.readFile(manifestCopyPath, 'utf8'),
+  ) as ViteManifest
+  const clientEntry = manifestJson['src/entry-client.tsx']
+
+  if (!clientEntry) {
+    throw new Error('E2E fixture: client entry missing from Vite manifest')
+  }
+
+  return {
+    tmpDir,
+    clientOutDir,
+    ssrOutDir,
+    manifestCopyPath,
+    manifestJson,
+    clientEntryFile: path.join(clientOutDir, clientEntry.file),
+    ssrEntryFile: path.join(ssrOutDir, 'entry-server.js'),
+  }
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 2000,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+
+  while (Date.now() < deadline) {
+    if (predicate()) return true
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+
+  return predicate()
+}
+
+const JSDOM_GLOBAL_KEYS = [
+  'window',
+  'document',
+  'HTMLElement',
+  'Node',
+  'Element',
+  'Event',
+  'MouseEvent',
+] as const
+
+function installJsdomGlobals(dom: JSDOM): () => void {
+  const globalScope = globalThis as unknown as Record<string, unknown>
+  const previous = new Map<string, unknown>()
+
+  for (const key of JSDOM_GLOBAL_KEYS) {
+    previous.set(key, globalScope[key])
+    globalScope[key] = key === 'window' ? dom.window : dom.window[key]
+  }
+
+  return () => {
+    for (const key of JSDOM_GLOBAL_KEYS) {
+      globalScope[key] = previous.get(key)
+    }
+  }
+}
+
+async function withJsdomHydration(
+  rendered: RenderedResult,
+  clientEntryFile: string,
+  run: (context: {
+    container: HTMLElement
+    waitForCondition: typeof waitForCondition
+  }) => Promise<void>,
+  mountOptions: { namespace?: string } = {},
+) {
+  const dom = new JSDOM(
+    `<!doctype html><html><head>${rendered.styleTags}</head><body><div id="root">${rendered.html}</div>${rendered.scriptTags}</body></html>`,
+    { url: 'http://localhost/' },
+  )
+
+  // Vite 8's real `__vitePreload` appends CSS <link> elements and waits for
+  // their `load` event. JSDOM never fetches external stylesheets, so settle the
+  // append in a microtask (the helper attaches its listener synchronously).
+  const head = dom.window.document.head
+  const originalAppendChild = head.appendChild.bind(head)
+  head.appendChild = ((node: Node) => {
+    const appended = originalAppendChild(node)
+    const link = appended as HTMLLinkElement
+
+    if (link.tagName === 'LINK' && link.rel === 'stylesheet') {
+      queueMicrotask(() => {
+        link.dispatchEvent(new dom.window.Event('load'))
+      })
     }
 
-    // 1. Real Vite 8 client build
-    await build({
-      root: tmpDir,
-      logLevel: 'silent',
-      resolve: { alias: sharedAlias },
-      plugins: [loadableVitePlugin({ manifestOutput: manifestCopyPath })],
-      build: {
-        outDir: clientOutDir,
-        rolldownOptions: {
-          input: path.join(srcDir, 'entry-client.tsx'),
-          preserveEntrySignatures: 'exports-only',
-        },
-      },
+    return appended
+  }) as typeof head.appendChild
+
+  const restoreGlobals = installJsdomGlobals(dom)
+  const consoleErrorSpy = vi.spyOn(console, 'error')
+  const recoverableErrors: unknown[] = []
+  let consoleErrors: unknown[][] = []
+  let root: ClientRoot | undefined
+
+  try {
+    const clientEntry = (await import(pathToFileURL(clientEntryFile).href)) as ClientEntry
+    const container = dom.window.document.getElementById('root')
+
+    if (!container) {
+      throw new Error('E2E fixture: missing #root hydration container')
+    }
+
+    root = await clientEntry.mount(container, {
+      namespace: mountOptions.namespace,
+      onRecoverableError: error => recoverableErrors.push(error),
     })
 
-    // 2. Real Vite 8 SSR build (bundled single file so Node resolves deps from tmpDir cleanly)
-    await build({
-      root: tmpDir,
-      logLevel: 'silent',
-      resolve: { alias: sharedAlias },
-      ssr: { noExternal: true },
-      plugins: [loadableVitePlugin()],
-      build: {
-        ssr: path.join(srcDir, 'entry-server.tsx'),
-        outDir: ssrOutDir,
-      },
-    })
-
-    // 3. Execute real SSR bundle against generated manifest.json
-    const ssrEntry = await import(pathToFileURL(path.join(ssrOutDir, 'entry-server.js')).href)
-    const rendered = ssrEntry.render(manifestCopyPath)
-
-    expect(rendered.html).toContain('Nested OK')
-    expect(rendered.chunks).toEqual(['src/Parent.tsx', 'src/Child.tsx'])
-    expect(rendered.styleTags).toContain('.css')
-    expect(rendered.scriptTags).toContain('["src/Parent.tsx","src/Child.tsx"]')
-    expect(rendered.scriptTags).toContain('type="module"')
-    expect(rendered.scriptTags).not.toContain(' async')
-    expect(rendered.linkTags).toContain('rel="modulepreload"')
-
-    // 4. Hydrate the built client bundle against the real SSR HTML in JSDOM
-    const manifestJson = JSON.parse(await fs.readFile(manifestCopyPath, 'utf8')) as Record<
-      string,
-      { file: string }
-    >
-    const clientEntryFile = path.join(clientOutDir, manifestJson['src/entry-client.tsx']!.file)
-    const dom = new JSDOM(
-      `<!doctype html><html><body><div id="root">${rendered.html}</div>${rendered.scriptTags}</body></html>`,
-      { url: 'http://localhost/' },
-    )
-
-    const prevWindow = globalThis.window
-    const prevDocument = globalThis.document
-    globalThis.window = dom.window as unknown as Window & typeof globalThis
-    globalThis.document = dom.window.document
-
+    await run({ container, waitForCondition })
+  } finally {
     try {
-      const clientEntry = await import(pathToFileURL(clientEntryFile).href)
-      const recoverableErrors: unknown[] = []
-      const container = dom.window.document.getElementById('root')!
-      const root = await clientEntry.mount(container, (err: unknown) => recoverableErrors.push(err))
-      await new Promise(resolve => setTimeout(resolve, 20))
-
-      expect(recoverableErrors).toEqual([])
-      expect(container.querySelector('.child-box')?.textContent).toBe('Nested OK')
-      root.unmount()
+      root?.unmount()
     } finally {
-      globalThis.window = prevWindow
-      globalThis.document = prevDocument
+      consoleErrors = [...consoleErrorSpy.mock.calls]
+      consoleErrorSpy.mockRestore()
+      restoreGlobals()
       dom.window.close()
     }
-  })
+  }
+
+  return { recoverableErrors, consoleErrors }
+}
+
+const REQUIRED_CHUNKS = [
+  'src/Parent.tsx',
+  'src/Child.tsx',
+  'src/Leaf.tsx',
+  'src/mathLib.ts',
+]
+
+function expectedRequiredChunksScript(namespace = ''): string {
+  return `<script id="${namespace}__LOADABLE_REQUIRED_CHUNKS__" type="application/json">${JSON.stringify(REQUIRED_CHUNKS)}</script>`
+}
+
+describe('@loadable-vite E2E — Vite 8 client + SSR build + hydration', () => {
+  it(
+    'builds a real Vite 8 app with 3-level nested lazy components, resolveComponent, loadable.lib, ssr: false, and CSS ordering (renderToString + hydration + interactivity)',
+    async () => {
+      const fixture = await buildFixtureApp()
+      const ssrEntry = (await import(
+        pathToFileURL(fixture.ssrEntryFile).href
+      )) as SsrEntry
+      const rendered = ssrEntry.renderSync(fixture.manifestCopyPath)
+
+      // Real renderToString output: all synchronous loadables rendered, client-only kept at fallback.
+      expect(rendered.html).toContain('AggreGate')
+      expect(rendered.html).toContain('Nested OK')
+      expect(rendered.html).toContain('data-testid="lib-sum">5<')
+      expect(rendered.html).toMatch(/Count: (?:<!-- -->)?0/)
+      expect(rendered.html).toContain('Client Loading...')
+      expect(rendered.html).not.toContain('Client Only Loaded')
+
+      // Multi-wave nested chunk discovery, in render order.
+      expect(rendered.chunks).toEqual(REQUIRED_CHUNKS)
+      expect(rendered.chunks).not.toContain('src/ClientOnly.tsx')
+
+      // CSS links: shared + entry + every lazy style, never the ssr:false chunk.
+      expect(rendered.styleTags).toMatch(/\/shared-[^"/]+\.css/)
+      expect(rendered.styleTags).toMatch(/\/entry-client-[^"/]+\.css/)
+      expect(rendered.styleTags).toMatch(/\/Parent-[^"/]+\.css/)
+      expect(rendered.styleTags).toMatch(/\/Child-[^"/]+\.css/)
+      expect(rendered.styleTags).toMatch(/\/Leaf-[^"/]+\.css/)
+      expect(rendered.styleTags).not.toMatch(/\/ClientOnly-[^"/]+\.css/)
+
+      const styleHrefs = [...rendered.styleTags.matchAll(/href="([^"]+)"/g)].map(
+        match => match[1]!,
+      )
+      const indexOfStyle = (pattern: RegExp): number =>
+        styleHrefs.findIndex(href => pattern.test(href))
+
+      const sharedCssIndex = indexOfStyle(/\/shared-[^"/]+\.css$/)
+      const entryCssIndex = indexOfStyle(/\/entry-client-[^"/]+\.css$/)
+      const parentCssIndex = indexOfStyle(/\/Parent-[^"/]+\.css$/)
+      const childCssIndex = indexOfStyle(/\/Child-[^"/]+\.css$/)
+      const leafCssIndex = indexOfStyle(/\/Leaf-[^"/]+\.css$/)
+
+      expect(sharedCssIndex).toBeGreaterThanOrEqual(0)
+      expect(entryCssIndex).toBeGreaterThan(sharedCssIndex)
+      expect(parentCssIndex).toBeGreaterThan(sharedCssIndex)
+      expect(childCssIndex).toBeGreaterThan(sharedCssIndex)
+      expect(leafCssIndex).toBeGreaterThan(sharedCssIndex)
+
+      // Script tags: required-chunks JSON + non-async module scripts.
+      expect(rendered.scriptTags).toContain(expectedRequiredChunksScript())
+      expect(rendered.scriptTags).toContain('type="module"')
+      expect(rendered.scriptTags).not.toContain(' async')
+      expect(rendered.scriptTags).not.toContain('type="module" type="module"')
+      expect(rendered.scriptTags).not.toContain('type="application/json" type="module"')
+
+      // Link tags: every style preload precedes the first modulepreload.
+      expect(rendered.linkTags).toContain('rel="preload" as="style"')
+      expect(rendered.linkTags).toContain('rel="modulepreload"')
+
+      const firstModulePreloadIndex = rendered.linkTags.indexOf('rel="modulepreload"')
+      const lastStylePreloadIndex = rendered.linkTags.lastIndexOf(
+        'rel="preload" as="style"',
+      )
+      expect(firstModulePreloadIndex).toBeGreaterThanOrEqual(0)
+      expect(lastStylePreloadIndex).toBeLessThan(firstModulePreloadIndex)
+
+      const hydration = await withJsdomHydration(
+        rendered,
+        fixture.clientEntryFile,
+        async ({ container, waitForCondition }) => {
+          expect(
+            container.querySelector('[data-testid="leaf-label"]')?.textContent,
+          ).toBe('Nested OK')
+          expect(
+            container.querySelector('[data-testid="lib-sum"]')?.textContent,
+          ).toBe('5')
+
+          const clientOnlyLoaded = await waitForCondition(
+            () =>
+              container.querySelector('[data-testid="client-only"]')?.textContent ===
+              'Client Only Loaded',
+          )
+          expect(clientOnlyLoaded).toBe(true)
+
+          const counter = container.querySelector<HTMLButtonElement>(
+            '[data-testid="counter-btn"]',
+          )
+          expect(counter).not.toBeNull()
+          expect(counter?.textContent).toBe('Count: 0')
+
+          counter!.click()
+
+          const counterUpdated = await waitForCondition(
+            () =>
+              container.querySelector('[data-testid="counter-btn"]')?.textContent ===
+              'Count: 1',
+          )
+          expect(counterUpdated).toBe(true)
+        },
+      )
+
+      expect(hydration.recoverableErrors).toEqual([])
+      expect(hydration.consoleErrors).toEqual([])
+    },
+    30_000,
+  )
+
+  it(
+    'supports streaming SSR (renderToPipeableStream + onShellReady) with early main asset lookup and zero-error hydration',
+    async () => {
+      const fixture = await buildFixtureApp()
+      const ssrEntry = (await import(
+        pathToFileURL(fixture.ssrEntryFile).href
+      )) as SsrEntry
+      const rendered = await ssrEntry.renderStream(fixture.manifestCopyPath)
+
+      // Looked up before rendering: entry/shared assets only, no lazy chunks.
+      expect(rendered.earlyMainScripts.length).toBeGreaterThan(0)
+
+      for (const lazyName of ['Parent', 'Child', 'Leaf', 'mathLib', 'ClientOnly']) {
+        expect(rendered.earlyMainScripts.some(url => url.includes(lazyName))).toBe(
+          false,
+        )
+      }
+
+      expect(rendered.html).toContain('Nested OK')
+      expect(rendered.html).toContain('Client Loading...')
+      expect(rendered.chunks).toEqual(REQUIRED_CHUNKS)
+      expect(rendered.styleTags).toContain('.css')
+      expect(rendered.scriptTags).toContain(expectedRequiredChunksScript())
+
+      for (const chunk of REQUIRED_CHUNKS) {
+        expect(rendered.scriptTags).toContain(`"${chunk}"`)
+      }
+
+      const hydration = await withJsdomHydration(
+        rendered,
+        fixture.clientEntryFile,
+        async ({ container, waitForCondition }) => {
+          const clientOnlyLoaded = await waitForCondition(
+            () =>
+              container.querySelector('[data-testid="client-only"]')?.textContent ===
+              'Client Only Loaded',
+          )
+          expect(clientOnlyLoaded).toBe(true)
+
+          const counter = container.querySelector<HTMLButtonElement>(
+            '[data-testid="counter-btn"]',
+          )
+          expect(counter).not.toBeNull()
+
+          counter!.click()
+
+          const counterUpdated = await waitForCondition(
+            () =>
+              container.querySelector('[data-testid="counter-btn"]')?.textContent ===
+              'Count: 1',
+          )
+          expect(counterUpdated).toBe(true)
+        },
+      )
+
+      expect(hydration.recoverableErrors).toEqual([])
+      expect(hydration.consoleErrors).toEqual([])
+    },
+    30_000,
+  )
+
+  it(
+    'supports custom namespace end-to-end across ChunkExtractor and loadableReady',
+    async () => {
+      const fixture = await buildFixtureApp()
+      const ssrEntry = (await import(
+        pathToFileURL(fixture.ssrEntryFile).href
+      )) as SsrEntry
+      const rendered = ssrEntry.renderSync(fixture.manifestCopyPath, {
+        namespace: 'agg',
+        publicPath: '/static/',
+      })
+
+      expect(rendered.scriptTags).toContain(
+        '<script id="agg__LOADABLE_REQUIRED_CHUNKS__" type="application/json">',
+      )
+      expect(rendered.scriptTags).toContain(expectedRequiredChunksScript('agg'))
+      expect(rendered.styleTags).toContain('href="/static/')
+      expect(rendered.scriptTags).toContain('src="/static/')
+
+      const hydration = await withJsdomHydration(
+        rendered,
+        fixture.clientEntryFile,
+        async ({ container, waitForCondition }) => {
+          expect(
+            container.querySelector('[data-testid="leaf-label"]')?.textContent,
+          ).toBe('Nested OK')
+          expect(
+            container.querySelector('[data-testid="lib-sum"]')?.textContent,
+          ).toBe('5')
+
+          // Let the post-hydration ssr:false update settle before unmounting,
+          // so unmount never lands as an "early update" on the fresh root.
+          const clientOnlyLoaded = await waitForCondition(
+            () =>
+              container.querySelector('[data-testid="client-only"]')?.textContent ===
+              'Client Only Loaded',
+          )
+          expect(clientOnlyLoaded).toBe(true)
+        },
+        { namespace: 'agg' },
+      )
+
+      expect(hydration.recoverableErrors).toEqual([])
+      expect(hydration.consoleErrors).toEqual([])
+    },
+    30_000,
+  )
 })
