@@ -115,13 +115,14 @@ interface InnerLoadableState {
 }
 
 function withChunkExtractor(Component: React.ComponentType<any>): React.ComponentType<any> {
-  return function WithChunkExtractor(props: any) {
-    return (
-      <Context.Consumer>
-        {extractor => <Component {...props} __chunkExtractor={extractor} />}
-      </Context.Consumer>
-    )
-  }
+  const LoadableWithChunkExtractor = (props: any) => (
+    <Context.Consumer>
+      {extractor => <Component {...props} __chunkExtractor={extractor} />}
+    </Context.Consumer>
+  )
+  const innerName = Component.displayName || Component.name || 'Loadable'
+  LoadableWithChunkExtractor.displayName = `${innerName}WithChunkExtractor`
+  return LoadableWithChunkExtractor
 }
 
 export function createLoadable(config: CreateLoadableConfig): CreateLoadableResult {
@@ -309,8 +310,14 @@ export function createLoadable(config: CreateLoadableConfig): CreateLoadableResu
         _prevProps: InnerLoadableProps<Props>,
         prevState: InnerLoadableState,
       ): void {
-        if (prevState.cacheKey !== this.state.cacheKey && !options.suspense) {
-          this.loadAsync()
+        if (prevState.cacheKey !== this.state.cacheKey) {
+          if (options.suspense) {
+            if (this.suspenseResult !== null && config.onLoad) {
+              config.onLoad(this.suspenseResult, this.props)
+            }
+          } else {
+            this.loadAsync()
+          }
         }
       }
 
@@ -351,20 +358,22 @@ export function createLoadable(config: CreateLoadableConfig): CreateLoadableResu
       }
 
       private loadAsync(): TrackedPromise<Module> {
+        const requestKey = this.state.cacheKey
         const cleanProps = stripInternalProps(this.props) as Props
         const promise = cachedLoad(cleanProps)
 
-        promise.then(
-          loadedModule => {
+        promise
+          .then(loadedModule => {
+            if (this.state.cacheKey !== requestKey) return
             const result = resolve(loadedModule, this.props, Loadable)
             this.safeSetState({ result, loading: false, error: null }, () => {
               this.triggerOnLoad()
             })
-          },
-          error => {
+          })
+          .catch(error => {
+            if (this.state.cacheKey !== requestKey) return
             this.safeSetState({ error, loading: false })
-          },
-        )
+          })
 
         return promise
       }
