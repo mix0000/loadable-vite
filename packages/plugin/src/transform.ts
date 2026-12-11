@@ -246,6 +246,9 @@ export async function transformLoadable(
   const comments: ParsedComment[] = parsed.comments
 
   const sortedComments = [...comments].sort((a, b) => a.start - b.start)
+  const commentByStart = new Map<number, ParsedComment>(
+    sortedComments.map((comment) => [comment.start, comment]),
+  )
   const magicTargets = new Map<number, ParsedComment>()
 
   for (const magicComment of sortedComments) {
@@ -262,7 +265,7 @@ export async function transformLoadable(
         moved = true
       }
 
-      const nextComment = sortedComments.find((comment) => comment.start === pos)
+      const nextComment = commentByStart.get(pos)
       if (nextComment) {
         pos = nextComment.end
         moved = true
@@ -393,13 +396,17 @@ export async function transformLoadable(
   const ms = new MagicString(code)
   const hoistedImports: string[] = []
 
+  const resolvedPaths = await Promise.all(
+    orderedTargets.map((target) =>
+      options.resolveImport ? options.resolveImport(target.specifier, options.id) : null,
+    ),
+  )
+
   for (let i = 0; i < orderedTargets.length; i += 1) {
     const target = orderedTargets[i]
     if (!target) continue
 
-    const resolved = options.resolveImport
-      ? await options.resolveImport(target.specifier, options.id)
-      : null
+    const resolved = resolvedPaths[i] ?? null
     const manifestKey = toManifestKey(resolved, target.specifier, options.root)
     const idLiteral = JSON.stringify(manifestKey)
 

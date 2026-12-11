@@ -358,6 +358,31 @@ describe('@loadable-vite/plugin — Vite 8 plugin hooks', () => {
     })
   })
 
+  it('exposes Rolldown/Vite 8 native transform hook filter for id and code', () => {
+    const plugin = loadableVitePlugin({
+      signatures: [{ name: 'myLoadable', from: 'my-pkg' }],
+    })
+
+    const transformHook = plugin.transform
+    expect(transformHook).toBeTypeOf('object')
+
+    if (!transformHook || typeof transformHook === 'function') {
+      throw new Error('Expected object-form transform hook')
+    }
+
+    expect(transformHook.handler).toBeTypeOf('function')
+    expect(transformHook.filter).toBeDefined()
+    expect(transformHook.filter?.id).toMatchObject({
+      include: expect.any(RegExp),
+      exclude: expect.any(Array),
+    })
+
+    const codeFilter = transformHook.filter?.code as { include?: string[] } | undefined
+    expect(codeFilter?.include).toEqual(
+      expect.arrayContaining(['#__LOADABLE__', '@loadable-vite/component', 'my-pkg']),
+    )
+  })
+
   it('copies generated manifest.json to manifestOutput in writeBundle', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'loadable-vite-manifest-'))
     try {

@@ -43,6 +43,14 @@ export function loadableVitePlugin(options: LoadableVitePluginOptions = {}): Plu
   let resolvedManifest: boolean | string = false
   let isSsrBuild = false
 
+  const codeInclude = Array.from(
+    new Set([
+      '#__LOADABLE__',
+      '@loadable-vite/component',
+      ...(options.signatures ?? []).map((sig) => sig.from),
+    ]),
+  )
+
   return {
     name: 'loadable-vite',
     enforce: 'pre',
@@ -63,40 +71,56 @@ export function loadableVitePlugin(options: LoadableVitePluginOptions = {}): Plu
       isSsrBuild = Boolean(config.build.ssr)
     },
 
-    async transform(code, id, transformOptions) {
-      if (id.startsWith('\0')) return null
-
-      const cleanId = id.split(/[?#]/)[0] ?? id
-      if (/[\\/]node_modules[\\/]/.test(cleanId)) return null
-      if (!/\.[cm]?[jt]sx?$/.test(cleanId)) return null
-
-      const ssr = Boolean(transformOptions?.ssr ?? isSsrBuild)
-
-      const result = await transformLoadable(code, {
-        id: cleanId,
-        root: resolvedRoot,
-        ssr,
-        signatures: options.signatures,
-        resolveImport: async (specifier, importer) => {
-          const resolved = await this.resolve(specifier, importer)
-          return resolved ? resolved.id : null
+    transform: {
+      filter: {
+        id: {
+          include: /\.[cm]?[jt]sx?(?:[?#].*)?$/,
+          exclude: [/[\\/]node_modules[\\/]/, /^\0/],
         },
-      })
+        code: {
+          include: codeInclude,
+        },
+      },
+      async handler(code, id, transformOptions) {
+        if (id.startsWith('\0')) return null
 
-      // MagicString's SourceMap is structurally a RawSourceMap; the public
-      // TransformLoadableResult intentionally exposes it as `unknown`.
-      return result as unknown as {
-        code: string
-        map: {
-          file?: string | null
-          mappings: string
-          names?: string[]
-          sources?: Array<string | null | undefined>
-          sourcesContent?: Array<string | null | undefined>
-          sourceRoot?: string
-          version?: number
+        const cleanId = id.split(/[?#]/)[0] ?? id
+        if (/[\\/]node_modules[\\/]/.test(cleanId)) return null
+        if (!/\.[cm]?[jt]sx?$/.test(cleanId)) return null
+
+        const env = (this as { environment?: { config?: { consumer?: string } } })
+          .environment
+        const ssr = Boolean(
+          transformOptions?.ssr ??
+            (env?.config?.consumer ? env.config.consumer === 'server' : isSsrBuild),
+        )
+
+        const result = await transformLoadable(code, {
+          id: cleanId,
+          root: resolvedRoot,
+          ssr,
+          signatures: options.signatures,
+          resolveImport: async (specifier, importer) => {
+            const resolved = await this.resolve(specifier, importer)
+            return resolved ? resolved.id : null
+          },
+        })
+
+        // MagicString's SourceMap is structurally a RawSourceMap; the public
+        // TransformLoadableResult intentionally exposes it as `unknown`.
+        return result as unknown as {
+          code: string
+          map: {
+            file?: string | null
+            mappings: string
+            names?: string[]
+            sources?: Array<string | null | undefined>
+            sourcesContent?: Array<string | null | undefined>
+            sourceRoot?: string
+            version?: number
+          } | null
         } | null
-      } | null
+      },
     },
 
     async writeBundle(outputOptions) {
