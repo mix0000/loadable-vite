@@ -631,4 +631,94 @@ describe('#edge cases', () => {
       /asset not found for entrypoint "src\/unknown.tsx"/,
     )
   })
+
+  it('should cache main assets, invalidate on addChunk, and protect the cache from mutation', () => {
+    const cachedExtractor = createExtractor()
+
+    const initialScripts = cachedExtractor.getMainAssets('script')
+    expect(initialScripts.map(asset => asset.url)).toEqual([
+      '/dist/assets/vendor.js',
+      '/dist/assets/main.js',
+    ])
+
+    const initialStyleTags = cachedExtractor.getStyleTags()
+    const initialScriptTags = cachedExtractor.getScriptTags()
+    const initialLinkTags = cachedExtractor.getLinkTags()
+
+    expect(cachedExtractor.getStyleTags()).toBe(initialStyleTags)
+    expect(cachedExtractor.getScriptTags()).toBe(initialScriptTags)
+    expect(cachedExtractor.getLinkTags()).toBe(initialLinkTags)
+
+    const mutableAssets = cachedExtractor.getMainAssets()
+    mutableAssets.push({
+      filename: 'assets/corrupt.js',
+      integrity: null,
+      scriptType: 'script',
+      chunk: 'corrupt',
+      url: '/dist/assets/corrupt.js',
+      path: path.join(distDir, 'assets/corrupt.js'),
+      type: 'mainAsset',
+      linkType: 'modulepreload',
+    })
+
+    expect(cachedExtractor.getMainAssets().map(asset => asset.url)).toEqual([
+      '/dist/assets/vendor.js',
+      '/dist/assets/vendor.css',
+      '/dist/assets/main.js',
+      '/dist/assets/main.css',
+    ])
+
+    cachedExtractor.addChunk('src/letters/A.tsx')
+
+    const styleTagsAfterAdd = cachedExtractor.getStyleTags()
+    const scriptTagsAfterAdd = cachedExtractor.getScriptTags()
+
+    expect(styleTagsAfterAdd).toContain('/dist/assets/letters-A.css')
+    expect(scriptTagsAfterAdd).toContain('/dist/assets/letters-A.js')
+    expect(scriptTagsAfterAdd).toContain('["src/letters/A.tsx"]')
+    expect(cachedExtractor.getMainAssets('script').map(asset => asset.url)).toContain(
+      '/dist/assets/letters-A.js',
+    )
+  })
+
+  it('should prefer isEntry chunks by name and share the manifest index across extractors', () => {
+    const sharedManifest: ViteManifest = {
+      'src/shared-non-entry.tsx': {
+        file: 'assets/shared-non-entry.js',
+        name: 'shared',
+        src: 'src/shared-non-entry.tsx',
+        isDynamicEntry: true,
+      },
+      'src/shared-entry.tsx': {
+        file: 'assets/shared-entry.js',
+        name: 'shared',
+        src: 'src/shared-entry.tsx',
+        isEntry: true,
+      },
+    }
+
+    const firstExtractor = new ChunkExtractor({
+      manifest: sharedManifest,
+      entrypoints: 'shared',
+      publicPath: '/dist/',
+      outputPath: distDir,
+    })
+    const secondExtractor = new ChunkExtractor({
+      manifest: sharedManifest,
+      entrypoints: 'shared',
+      publicPath: '/dist/',
+      outputPath: distDir,
+    })
+
+    const expectedUrls = ['/dist/assets/shared-entry.js']
+
+    expect(firstExtractor.getMainAssets('script').map(asset => asset.url)).toEqual(expectedUrls)
+    expect(secondExtractor.getMainAssets('script').map(asset => asset.url)).toEqual(expectedUrls)
+    expect(firstExtractor.getEntrypointPath()).toBe(
+      path.join(distDir, 'assets/shared-entry.js'),
+    )
+    expect(secondExtractor.getEntrypointPath('src/shared-non-entry.tsx')).toBe(
+      path.join(distDir, 'assets/shared-non-entry.js'),
+    )
+  })
 })

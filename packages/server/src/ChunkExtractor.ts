@@ -30,6 +30,51 @@ export interface ViteManifestChunk {
 
 export type ViteManifest = Record<string, ViteManifestChunk>
 
+interface ManifestIndex {
+  entryKeys: string[]
+  byName: Map<string, string>
+  bySrc: Map<string, string>
+}
+
+const manifestIndexCache = new WeakMap<ViteManifest, ManifestIndex>()
+
+function getManifestIndex(manifest: ViteManifest): ManifestIndex {
+  let index = manifestIndexCache.get(manifest)
+
+  if (index) {
+    return index
+  }
+
+  const entryKeys: string[] = []
+  const byName = new Map<string, string>()
+  const bySrc = new Map<string, string>()
+
+  for (const [key, entry] of Object.entries(manifest)) {
+    if (entry.isEntry) {
+      entryKeys.push(key)
+    }
+
+    if (entry.name !== undefined) {
+      const existingKey = byName.get(entry.name)
+
+      if (
+        existingKey === undefined ||
+        (entry.isEntry === true && !manifest[existingKey]?.isEntry)
+      ) {
+        byName.set(entry.name, key)
+      }
+    }
+
+    if (entry.src !== undefined && !bySrc.has(entry.src)) {
+      bySrc.set(entry.src, key)
+    }
+  }
+
+  index = { entryKeys, byName, bySrc }
+  manifestIndexCache.set(manifest, index)
+  return index
+}
+
 export interface InputFileSystem {
   readFileSync(path: string, encoding?: BufferEncoding): string | Buffer
   readFile(
@@ -105,41 +150,21 @@ function getFileScriptType(fileName: string): ScriptType | null {
 
 type ResolvedExtraProps = Record<string, string | boolean | undefined>
 
-function resolveExtraProps(asset: Chunk | null, extraProps?: ExtraProps): ResolvedExtraProps {
-  if (!extraProps) {
-    return {}
-  }
-
-  if (typeof extraProps === 'function') {
-    return extraProps(asset) ?? {}
-  }
-
-  return extraProps
-}
-
-function omitExtraProps(
-  props: ResolvedExtraProps,
-  omitKeys: ReadonlySet<string>,
-): ResolvedExtraProps {
-  const result: ResolvedExtraProps = {}
-
-  for (const [key, value] of Object.entries(props)) {
-    if (omitKeys.has(key.toLowerCase()) || value === undefined) {
-      continue
-    }
-
-    result[key] = value
-  }
-
-  return result
-}
-
 function extraPropsToString(
   asset: Chunk | null,
   extraProps?: ExtraProps,
   omitKeys?: ReadonlySet<string>,
 ): string {
-  const props = resolveExtraProps(asset, extraProps)
+  if (!extraProps) {
+    return ''
+  }
+
+  const props = typeof extraProps === 'function' ? extraProps(asset) : extraProps
+
+  if (!props) {
+    return ''
+  }
+
   let result = ''
 
   for (const [key, value] of Object.entries(props)) {
@@ -159,6 +184,36 @@ function extraPropsToString(
   }
 
   return result
+}
+
+function resolveElementExtraProps(
+  asset: Chunk | null,
+  extraProps?: ExtraProps,
+  omitKeys?: ReadonlySet<string>,
+): ResolvedExtraProps | undefined {
+  if (!extraProps) {
+    return undefined
+  }
+
+  const props = typeof extraProps === 'function' ? extraProps(asset) : extraProps
+
+  if (!props) {
+    return undefined
+  }
+
+  const result: ResolvedExtraProps = {}
+  let hasKeys = false
+
+  for (const [key, value] of Object.entries(props)) {
+    if (omitKeys?.has(key.toLowerCase()) || value === undefined) {
+      continue
+    }
+
+    result[key] = value
+    hasKeys = true
+  }
+
+  return hasKeys ? result : undefined
 }
 
 const OMIT_TYPE_ATTR = new Set(['type'])
@@ -210,7 +265,7 @@ function assetToStyleTagInline(
 }
 
 function assetToScriptElement(asset: Chunk, extraProps?: ExtraProps): React.ReactElement {
-  const extra = omitExtraProps(resolveExtraProps(asset, extraProps), OMIT_TYPE_ATTR)
+  const extra = resolveElementExtraProps(asset, extraProps, OMIT_TYPE_ATTR)
 
   return React.createElement('script', {
     key: asset.url,
@@ -218,12 +273,12 @@ function assetToScriptElement(asset: Chunk, extraProps?: ExtraProps): React.Reac
     'data-chunk': asset.chunk,
     src: asset.url,
     ...(asset.integrity ? { integrity: asset.integrity } : undefined),
-    ...(extra as React.ScriptHTMLAttributes<HTMLScriptElement>),
+    ...(extra ? (extra as React.ScriptHTMLAttributes<HTMLScriptElement>) : undefined),
   })
 }
 
 function assetToStyleElement(asset: Chunk, extraProps?: ExtraProps): React.ReactElement {
-  const extra = omitExtraProps(resolveExtraProps(asset, extraProps), new Set())
+  const extra = resolveElementExtraProps(asset, extraProps)
 
   return React.createElement('link', {
     key: asset.url,
@@ -231,7 +286,7 @@ function assetToStyleElement(asset: Chunk, extraProps?: ExtraProps): React.React
     rel: 'stylesheet',
     href: asset.url,
     ...(asset.integrity ? { integrity: asset.integrity } : undefined),
-    ...(extra as React.LinkHTMLAttributes<HTMLLinkElement>),
+    ...(extra ? (extra as React.LinkHTMLAttributes<HTMLLinkElement>) : undefined),
   })
 }
 
@@ -241,13 +296,13 @@ function assetToStyleElementInline(
   inputFileSystem: InputFileSystem,
 ): Promise<React.ReactElement> {
   return readAssetFile(asset, inputFileSystem).then(data => {
-    const extra = omitExtraProps(resolveExtraProps(asset, extraProps), new Set())
+    const extra = resolveElementExtraProps(asset, extraProps)
 
     return React.createElement('style', {
       key: asset.url,
       type: 'text/css',
       'data-chunk': asset.chunk,
-      ...(extra as React.StyleHTMLAttributes<HTMLStyleElement>),
+      ...(extra ? (extra as React.StyleHTMLAttributes<HTMLStyleElement>) : undefined),
       dangerouslySetInnerHTML: { __html: data },
     })
   })
@@ -255,7 +310,7 @@ function assetToStyleElementInline(
 
 function assetToLinkElement(asset: Chunk, extraProps?: ExtraProps): React.ReactElement {
   const hint = asset.type === 'childAsset' ? 'data-parent-chunk' : 'data-chunk'
-  const extra = omitExtraProps(resolveExtraProps(asset, extraProps), new Set())
+  const extra = resolveElementExtraProps(asset, extraProps)
 
   const props = {
     key: asset.url,
@@ -264,7 +319,7 @@ function assetToLinkElement(asset: Chunk, extraProps?: ExtraProps): React.ReactE
     ...(asset.linkType !== 'modulepreload' ? { as: asset.scriptType } : undefined),
     href: asset.url,
     ...(asset.integrity ? { integrity: asset.integrity } : undefined),
-    ...extra,
+    ...(extra ? (extra as React.LinkHTMLAttributes<HTMLLinkElement>) : undefined),
   }
 
   return React.createElement(
@@ -281,6 +336,10 @@ export class ChunkExtractor implements ChunkExtractorLike {
   public readonly entrypoints: string[]
   public readonly chunks: string[]
   public inputFileSystem: InputFileSystem
+
+  private readonly chunkSet = new Set<string>()
+  private cachedMainAssets: Chunk[] | null = null
+  private cachedChunksLength = 0
 
   constructor(options: ChunkExtractorOptions = {}) {
     this.inputFileSystem = options.inputFileSystem ?? defaultInputFileSystem
@@ -316,9 +375,7 @@ export class ChunkExtractor implements ChunkExtractorLike {
         ? [...options.entrypoints]
         : [options.entrypoints]
     } else {
-      this.entrypoints = Object.entries(this.manifest)
-        .filter(([, chunk]) => Boolean(chunk.isEntry))
-        .map(([key]) => key)
+      this.entrypoints = [...getManifestIndex(this.manifest).entryKeys]
     }
 
     this.chunks = []
@@ -329,39 +386,26 @@ export class ChunkExtractor implements ChunkExtractorLike {
       return chunkId
     }
 
-    const normalized = chunkId.replace(/\\/g, '/')
+    const normalized = chunkId.includes('\\') ? chunkId.replace(/\\/g, '/') : chunkId
 
-    if (Object.prototype.hasOwnProperty.call(this.manifest, normalized)) {
+    if (
+      normalized !== chunkId &&
+      Object.prototype.hasOwnProperty.call(this.manifest, normalized)
+    ) {
       return normalized
     }
 
-    let namedKey: string | undefined
+    const index = getManifestIndex(this.manifest)
+    const byNameKey = index.byName.get(chunkId)
 
-    for (const [key, entry] of Object.entries(this.manifest)) {
-      if (entry.name !== chunkId) {
-        continue
-      }
-
-      if (entry.isEntry === true) {
-        return key
-      }
-
-      if (namedKey === undefined) {
-        namedKey = key
-      }
+    if (byNameKey !== undefined) {
+      return byNameKey
     }
 
-    if (namedKey !== undefined) {
-      return namedKey
-    }
-
-    for (const [key, entry] of Object.entries(this.manifest)) {
-      if (entry.src === chunkId || entry.src === normalized) {
-        return key
-      }
-    }
-
-    return undefined
+    return (
+      index.bySrc.get(chunkId) ??
+      (normalized !== chunkId ? index.bySrc.get(normalized) : undefined)
+    )
   }
 
   private collectManifestKeys(rootChunks: string[]): string[] {
@@ -448,9 +492,13 @@ export class ChunkExtractor implements ChunkExtractorLike {
   }
 
   addChunk(chunk: string): void {
-    if (!this.chunks.includes(chunk)) {
-      this.chunks.push(chunk)
+    if (this.chunkSet.has(chunk)) {
+      return
     }
+
+    this.chunkSet.add(chunk)
+    this.chunks.push(chunk)
+    this.cachedMainAssets = null
   }
 
   collectChunks(app: React.ReactElement): React.ReactElement {
@@ -470,18 +518,27 @@ export class ChunkExtractor implements ChunkExtractorLike {
     return path.join(this.outputPath, cleanFileName(entry.file))
   }
 
+  private getAllMainAssets(): Chunk[] {
+    if (this.cachedMainAssets === null || this.cachedChunksLength !== this.chunks.length) {
+      this.cachedMainAssets = this.collectChunkAssets([...this.entrypoints, ...this.chunks])
+      this.cachedChunksLength = this.chunks.length
+    }
+
+    return this.cachedMainAssets
+  }
+
   getMainAssets(scriptType?: ScriptType | (string & {})): Chunk[] {
-    const assets = this.collectChunkAssets([...this.entrypoints, ...this.chunks])
+    const assets = this.getAllMainAssets()
 
     if (scriptType) {
       return assets.filter(asset => asset.scriptType === scriptType)
     }
 
-    return assets
+    return [...assets]
   }
 
   getPreAssets(): Chunk[] {
-    const assets = this.getMainAssets()
+    const assets = this.getAllMainAssets()
 
     return [
       ...assets.filter(asset => asset.scriptType === 'style'),
@@ -502,14 +559,14 @@ export class ChunkExtractor implements ChunkExtractorLike {
 
   getRequiredChunksScriptElements(extraProps?: ExtraProps): React.ReactElement[] {
     const id = getRequiredChunkKey(this.namespace)
-    const extra = omitExtraProps(resolveExtraProps(null, extraProps), OMIT_TYPE_ATTR)
+    const extra = resolveElementExtraProps(null, extraProps, OMIT_TYPE_ATTR)
 
     return [
       React.createElement('script', {
         key: id,
         id,
         type: 'application/json',
-        ...(extra as React.ScriptHTMLAttributes<HTMLScriptElement>),
+        ...(extra ? (extra as React.ScriptHTMLAttributes<HTMLScriptElement>) : undefined),
         dangerouslySetInnerHTML: { __html: this.getRequiredChunksScriptContent() },
       }),
     ]
