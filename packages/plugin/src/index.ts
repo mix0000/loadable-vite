@@ -1,4 +1,7 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
 import type { Plugin } from 'vite'
+import { transformLoadable } from './transform.js'
 
 export interface LoadableSignature {
   name: string
@@ -32,15 +35,89 @@ export interface TransformLoadableResult {
   map?: unknown
 }
 
-export function transformLoadable(
-  _code: string,
-  _options: TransformLoadableOptions,
-): Promise<TransformLoadableResult | null> {
-  throw new Error('Not implemented: transformLoadable')
-}
+export { transformLoadable }
 
-export function loadableVitePlugin(_options?: LoadableVitePluginOptions): Plugin {
-  throw new Error('Not implemented: loadableVitePlugin')
+export function loadableVitePlugin(options: LoadableVitePluginOptions = {}): Plugin {
+  let resolvedRoot = process.cwd()
+  let resolvedOutDir = 'dist'
+  let resolvedManifest: boolean | string = false
+  let isSsrBuild = false
+
+  return {
+    name: 'loadable-vite',
+    enforce: 'pre',
+
+    config(userConfig, env) {
+      if (env.command !== 'build') return undefined
+      if (env.isSsrBuild || Boolean(userConfig.build?.ssr)) return undefined
+      if (options.manifest === false) return undefined
+      if (options.manifest === undefined && userConfig.build?.manifest) return undefined
+
+      return { build: { manifest: options.manifest ?? true } }
+    },
+
+    configResolved(config) {
+      resolvedRoot = config.root
+      resolvedOutDir = config.build.outDir
+      resolvedManifest = config.build.manifest
+      isSsrBuild = Boolean(config.build.ssr)
+    },
+
+    async transform(code, id, transformOptions) {
+      if (id.startsWith('\0')) return null
+
+      const cleanId = id.split(/[?#]/)[0] ?? id
+      if (/[\\/]node_modules[\\/]/.test(cleanId)) return null
+      if (!/\.[cm]?[jt]sx?$/.test(cleanId)) return null
+
+      const ssr = Boolean(transformOptions?.ssr ?? isSsrBuild)
+
+      const result = await transformLoadable(code, {
+        id: cleanId,
+        root: resolvedRoot,
+        ssr,
+        signatures: options.signatures,
+        resolveImport: async (specifier, importer) => {
+          const resolved = await this.resolve(specifier, importer)
+          return resolved ? resolved.id : null
+        },
+      })
+
+      // MagicString's SourceMap is structurally a RawSourceMap; the public
+      // TransformLoadableResult intentionally exposes it as `unknown`.
+      return result as unknown as {
+        code: string
+        map: {
+          file?: string | null
+          mappings: string
+          names?: string[]
+          sources?: Array<string | null | undefined>
+          sourcesContent?: Array<string | null | undefined>
+          sourceRoot?: string
+          version?: number
+        } | null
+      } | null
+    },
+
+    async writeBundle(outputOptions) {
+      if (!options.manifestOutput || isSsrBuild || !resolvedManifest) return
+
+      const outDir =
+        outputOptions.dir ??
+        (path.isAbsolute(resolvedOutDir)
+          ? resolvedOutDir
+          : path.resolve(resolvedRoot, resolvedOutDir))
+      const manifestRel =
+        typeof resolvedManifest === 'string' ? resolvedManifest : '.vite/manifest.json'
+      const srcPath = path.resolve(outDir, manifestRel)
+      const destPath = path.isAbsolute(options.manifestOutput)
+        ? options.manifestOutput
+        : path.resolve(resolvedRoot, options.manifestOutput)
+
+      await fs.mkdir(path.dirname(destPath), { recursive: true })
+      await fs.copyFile(srcPath, destPath)
+    },
+  }
 }
 
 export default loadableVitePlugin
