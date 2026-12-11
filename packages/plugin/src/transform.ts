@@ -470,6 +470,6 @@ export async function transformLoadable(
 
   return {
     code: ms.toString(),
-    map: ms.generateMap({ hires: true, source: options.id }),
+    map: ms.generateMap({ hires: 'boundary', source: options.id }),
   }
 }
