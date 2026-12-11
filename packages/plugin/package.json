@@ -1,0 +1,42 @@
+{
+  "name": "@loadable-vite/plugin",
+  "version": "0.1.0",
+  "description": "Vite 8 Oxc transform and manifest plugin for @loadable-vite (replaces @loadable/babel-plugin and @loadable/webpack-plugin).",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mix0000/loadable-vite.git",
+    "directory": "packages/plugin"
+  },
+  "author": "Muhammed Teuvazhukov",
+  "contributors": [
+    "Greg Bergé <berge.greg@gmail.com> (original @loadable/babel-plugin and @loadable/webpack-plugin author)"
+  ],
+  "funding": {
+    "type": "github",
+    "url": "https://github.com/sponsors/gregberge"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "peerDependencies": {
+    "vite": "^8.0.0"
+  },
+  "dependencies": {
+    "magic-string": "^0.30.17"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
