@@ -152,8 +152,8 @@ describe('@loadable-vite/plugin — transformLoadable', () => {
     })
   })
 
-  describe('SSR mode (sync static import hoisting)', () => {
-    it('hoists static namespace import and emits requireSync / isReady for single-bundle SSR', async () => {
+  describe('SSR mode (lazy require)', () => {
+    it('emits lazy requireSync / requireAsync / isReady without top-level import hoisting', async () => {
       const result = await runTransform(
         `
         import loadable from '@loadable-vite/component'
@@ -164,15 +164,15 @@ describe('@loadable-vite/plugin — transformLoadable', () => {
         { ssr: true },
       )
 
-      expect(result).toContain('import * as __loadable_0 from "./ModA"')
+      expect(result).not.toContain('import * as __loadable_')
       expect(result).toContain('id: "src/ModA.tsx"')
-      expect(result).toContain('requireSync()')
-      expect(result).toContain('return __loadable_0')
-      expect(result).toContain('isReady()')
+      expect(result).toContain('requireSync() { return require("./ModA"); }')
+      expect(result).toContain('requireAsync: () => Promise.resolve(require("./ModA"))')
+      expect(result).toContain('isReady() { return true; }')
       expect(result).toContain('resolveComponent: m => m.ModA')
     })
 
-    it('hoists distinct static imports when a file contains multiple loadable() calls', async () => {
+    it('emits lazy require() for each call when a file contains multiple loadable() calls', async () => {
       const result = await runTransform(
         `
         import loadable from '@loadable-vite/component'
@@ -182,10 +182,59 @@ describe('@loadable-vite/plugin — transformLoadable', () => {
         { ssr: true },
       )
 
-      expect(result).toContain('import * as __loadable_0 from "./ModA"')
-      expect(result).toContain('import * as __loadable_1 from "./ModB"')
+      expect(result).not.toContain('import * as __loadable_')
+      expect(result).toContain('return require("./ModA")')
+      expect(result).toContain('return require("./ModB")')
       expect(result).toContain('id: "src/ModA.tsx"')
       expect(result).toContain('id: "src/ModB.tsx"')
+    })
+
+    it('omits module require entirely in SSR mode when { ssr: false } is statically set', async () => {
+      const result = await runTransform(
+        `
+        import loadable from '@loadable-vite/component'
+        export const ClientOnly = loadable(() => import('./ClientOnly'), {
+          ssr: false,
+          fallback: null,
+        })
+      `,
+        { ssr: true },
+      )
+
+      expect(result).not.toContain('require("./ClientOnly")')
+      expect(result).not.toContain('import * as __loadable_')
+      expect(result).toContain('id: "src/ClientOnly.tsx"')
+      expect(result).toContain('isReady() { return false; }')
+      expect(result).toContain('requireSync() { return {}; }')
+    })
+
+    it('falls back to lazy require() when a spread follows ssr: false, and keeps browser import() when ssr is false', async () => {
+      const ssrResult = await runTransform(
+        `
+        import loadable from '@loadable-vite/component'
+        const extra = {}
+        export const ClientOnly = loadable(() => import('./ClientOnly'), {
+          ssr: false,
+          ...extra,
+        })
+      `,
+        { ssr: true },
+      )
+
+      expect(ssrResult).toContain('return require("./ClientOnly")')
+      expect(ssrResult).toContain('isReady() { return true; }')
+
+      const browserResult = await runTransform(
+        `
+        import loadable from '@loadable-vite/component'
+        export const ClientOnly = loadable(() => import('./ClientOnly'), {
+          ssr: false,
+        })
+      `,
+        { ssr: false },
+      )
+
+      expect(browserResult).toContain("requireAsync: () => import('./ClientOnly')")
     })
   })
 

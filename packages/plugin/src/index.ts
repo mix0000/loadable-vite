@@ -22,7 +22,7 @@ export interface TransformLoadableOptions {
   id: string
   /** Project root used to compute normalized manifest keys */
   root?: string
-  /** Whether transforming for SSR build (hoists static imports for sync resolution) */
+  /** Whether transforming for SSR build (emits lazy require() for sync resolution) */
   ssr?: boolean
   /** Custom import signatures */
   signatures?: LoadableSignature[]
