@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -461,6 +462,171 @@ function expectedRequiredChunksScript(namespace = ''): string {
   return `<script id="${namespace}__LOADABLE_REQUIRED_CHUNKS__" type="application/json">${JSON.stringify(REQUIRED_CHUNKS)}</script>`
 }
 
+interface LazyCrashFixtureApp {
+  tmpDir: string
+  clientOutDir: string
+  ssrOutDir: string
+  manifestCopyPath: string
+  ssrEntryFile: string
+}
+
+interface LazyCrashSsrEntry {
+  renderRoute(
+    manifestFile: string,
+    route: 'safe' | 'map',
+  ): {
+    html: string
+    chunks: string[]
+    scriptTags: string
+  }
+}
+
+const LAZY_CRASH_FIXTURE_FILES: Record<string, string> = {
+  'browserOnlyDep.ts': `if (typeof window === 'undefined') {
+  throw new Error('window is not defined')
+}
+export const MAP_READY = true
+`,
+  'CrashMap.tsx': `import { MAP_READY } from './browserOnlyDep'
+export default function CrashMap() {
+  return <div data-testid="crash-map">Map {String(MAP_READY)}</div>
+}
+`,
+  'ClientOnlyCrash.tsx': `throw new Error('client-only window is not defined')
+export default function ClientOnlyCrash() {
+  return <span>ClientOnlyCrash</span>
+}
+`,
+  'SafePage.tsx': `export default function SafePage() {
+  return <div data-testid="safe-page">Safe Page OK</div>
+}
+`,
+  'App.tsx': `import loadable from '@loadable-vite/component'
+
+const SafePage = loadable(() => import('./SafePage'))
+const CrashMap = loadable(() => import('./CrashMap'))
+const ClientOnlyCrash = loadable(() => import('./ClientOnlyCrash'), {
+  ssr: false,
+  fallback: <span data-testid="client-crash-fallback">Client Fallback</span>,
+})
+
+export function App({ route }: { route: 'safe' | 'map' }) {
+  return (
+    <main>
+      {route === 'safe' ? <SafePage /> : <CrashMap />}
+      <ClientOnlyCrash />
+    </main>
+  )
+}
+`,
+  'entry-client.tsx': `import { App } from './App'
+export { App }
+`,
+  'entry-server.tsx': `import { renderToString } from 'react-dom/server'
+import { ChunkExtractor } from '@loadable-vite/server'
+import { App } from './App'
+
+export function renderRoute(manifestFile: string, route: 'safe' | 'map') {
+  const extractor = new ChunkExtractor({
+    manifestFile,
+    entrypoints: 'src/entry-client.tsx',
+    publicPath: '/',
+  })
+  const html = renderToString(extractor.collectChunks(<App route={route} />))
+  return {
+    html,
+    chunks: extractor.chunks,
+    scriptTags: extractor.getScriptTags({ type: 'module' }),
+  }
+}
+`,
+}
+
+async function buildLazyCrashFixtureApp({
+  ssrFormat,
+}: {
+  ssrFormat: 'esm' | 'cjs'
+}): Promise<LazyCrashFixtureApp> {
+  const tmpDir = await fs.realpath(
+    await fs.mkdtemp(path.join(os.tmpdir(), 'loadable-vite-lazy-crash-')),
+  )
+  tempDirs.push(tmpDir)
+
+  const srcDir = path.join(tmpDir, 'src')
+  await fs.mkdir(srcDir, { recursive: true })
+  await fs.writeFile(
+    path.join(tmpDir, 'package.json'),
+    `${JSON.stringify({ type: 'module' }, null, 2)}\n`,
+  )
+
+  await Promise.all(
+    Object.entries(LAZY_CRASH_FIXTURE_FILES).map(([fileName, content]) =>
+      fs.writeFile(path.join(srcDir, fileName), content),
+    ),
+  )
+
+  const clientOutDir = path.join(tmpDir, 'dist/client')
+  const ssrOutDir = path.join(tmpDir, 'dist/server')
+  // Keep the manifest copy OUTSIDE ssrOutDir: the SSR build empties its outDir.
+  const manifestCopyPath = path.join(tmpDir, 'dist/loadable-manifest.json')
+
+  const sharedAlias = {
+    '@loadable-vite/component': path.resolve(repoRoot, 'packages/component/src/index.ts'),
+    '@loadable-vite/server': path.resolve(repoRoot, 'packages/server/src/index.ts'),
+    react: path.resolve(repoRoot, 'node_modules/react'),
+    'react-dom': path.resolve(repoRoot, 'node_modules/react-dom'),
+  }
+
+  await build({
+    root: tmpDir,
+    logLevel: 'silent',
+    resolve: { alias: sharedAlias },
+    plugins: [loadableVitePlugin({ manifestOutput: manifestCopyPath })],
+    build: {
+      outDir: clientOutDir,
+      rolldownOptions: {
+        input: path.join(srcDir, 'entry-client.tsx'),
+        preserveEntrySignatures: 'exports-only',
+      },
+    },
+  })
+
+  await build({
+    root: tmpDir,
+    logLevel: 'silent',
+    resolve: { alias: sharedAlias },
+    ssr: { noExternal: true },
+    plugins: [loadableVitePlugin()],
+    build: {
+      ssr: path.join(srcDir, 'entry-server.tsx'),
+      outDir: ssrOutDir,
+      minify: false,
+      ...(ssrFormat === 'cjs'
+        ? {
+            rolldownOptions: {
+              output: {
+                format: 'cjs' as const,
+                entryFileNames: 'ssr.cjs',
+                codeSplitting: false,
+              },
+            },
+          }
+        : {}),
+    },
+  })
+
+  return {
+    tmpDir,
+    clientOutDir,
+    ssrOutDir,
+    manifestCopyPath,
+    ssrEntryFile: path.join(
+      ssrOutDir,
+      ssrFormat === 'cjs' ? 'ssr.cjs' : 'entry-server.js',
+    ),
+  }
+}
+
 describe('@loadable-vite E2E — Vite 8 client + SSR build + hydration', () => {
   it(
     'builds a real Vite 8 app with 3-level nested lazy components, resolveComponent, loadable.lib, ssr: false, and CSS ordering (renderToString + hydration + interactivity)',
@@ -673,6 +839,55 @@ describe('@loadable-vite E2E — Vite 8 client + SSR build + hydration', () => {
 
       expect(hydration.recoverableErrors).toEqual([])
       expect(hydration.consoleErrors).toEqual([])
+    },
+    30_000,
+  )
+
+  it(
+    'defers unrendered and { ssr: false } browser-only lazy modules on ESM SSR startup',
+    async () => {
+      const fixture = await buildLazyCrashFixtureApp({ ssrFormat: 'esm' })
+      const ssrEntry = (await import(
+        pathToFileURL(fixture.ssrEntryFile).href
+      )) as LazyCrashSsrEntry
+      const ssrSource = await fs.readFile(fixture.ssrEntryFile, 'utf8')
+
+      // The ssr: false module throws at top level; it must be fully excluded so
+      // merely importing the SSR entry never evaluates (or even contains) it.
+      expect(ssrSource).not.toContain('client-only window is not defined')
+
+      const rendered = ssrEntry.renderRoute(fixture.manifestCopyPath, 'safe')
+      expect(rendered.html).toContain('Safe Page OK')
+      expect(rendered.html).toContain('Client Fallback')
+      expect(rendered.chunks).toEqual(['src/SafePage.tsx'])
+
+      // CrashMap + its transitive browser-only dep are only required lazily when
+      // actually rendered, so an unrendered route never executes them.
+      expect(() => ssrEntry.renderRoute(fixture.manifestCopyPath, 'map')).toThrow(
+        'window is not defined',
+      )
+    },
+    30_000,
+  )
+
+  it(
+    'defers unrendered and { ssr: false } browser-only lazy modules on CJS SSR startup (codeSplitting: false)',
+    async () => {
+      const fixture = await buildLazyCrashFixtureApp({ ssrFormat: 'cjs' })
+      const requireCjs = createRequire(import.meta.url)
+      const ssrEntry = requireCjs(fixture.ssrEntryFile) as LazyCrashSsrEntry
+      const ssrSource = await fs.readFile(fixture.ssrEntryFile, 'utf8')
+
+      expect(ssrSource).not.toContain('client-only window is not defined')
+
+      const rendered = ssrEntry.renderRoute(fixture.manifestCopyPath, 'safe')
+      expect(rendered.html).toContain('Safe Page OK')
+      expect(rendered.html).toContain('Client Fallback')
+      expect(rendered.chunks).toEqual(['src/SafePage.tsx'])
+
+      expect(() => ssrEntry.renderRoute(fixture.manifestCopyPath, 'map')).toThrow(
+        'window is not defined',
+      )
     },
     30_000,
   )

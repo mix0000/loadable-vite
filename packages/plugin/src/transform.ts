@@ -44,6 +44,7 @@ interface TransformTarget {
   node: PositionedAstNode
   specifier: string
   comment?: ParsedComment
+  ssrDisabled?: boolean
 }
 
 function isAstNode(value: unknown): value is AstNode {
@@ -130,6 +131,57 @@ function evaluateStaticString(node: unknown): string | null {
   }
 
   return null
+}
+
+function hasStaticSsrFalse(optionsArg: unknown): boolean {
+  let node = optionsArg
+
+  while (
+    isAstNode(node) &&
+    (node.type === 'ParenthesizedExpression' ||
+      node.type === 'TSAsExpression' ||
+      node.type === 'TSSatisfiesExpression')
+  ) {
+    node = node.expression
+  }
+
+  if (
+    !isAstNode(node) ||
+    node.type !== 'ObjectExpression' ||
+    !Array.isArray(node.properties)
+  ) {
+    return false
+  }
+
+  let ssrFalse = false
+
+  for (const prop of node.properties) {
+    if (!isAstNode(prop)) continue
+
+    if (prop.type === 'SpreadElement') {
+      // A spread after `ssr: false` could override `ssr` at runtime.
+      ssrFalse = false
+      continue
+    }
+
+    if (prop.type !== 'Property' || prop.kind !== 'init') continue
+
+    const key = prop.key
+    if (!isAstNode(key)) continue
+
+    const isSsrKey =
+      prop.computed === false
+        ? (key.type === 'Identifier' && key.name === 'ssr') ||
+          (key.type === 'Literal' && key.value === 'ssr')
+        : key.type === 'Literal' && key.value === 'ssr'
+
+    if (!isSsrKey) continue
+
+    const value = prop.value
+    ssrFalse = isAstNode(value) && value.type === 'Literal' && value.value === false
+  }
+
+  return ssrFalse
 }
 
 function collectMatchedBindings(
@@ -282,6 +334,7 @@ export async function transformLoadable(
     const existing = targetByStart.get(target.node.start)
     if (existing) {
       if (target.comment && !existing.comment) existing.comment = target.comment
+      if (target.ssrDisabled) existing.ssrDisabled = true
       return
     }
     targetByStart.set(target.node.start, target)
@@ -329,6 +382,7 @@ export async function transformLoadable(
               kind: 'function',
               node: toPositioned(arg0, span),
               specifier,
+              ssrDisabled: hasStaticSsrFalse(node.arguments[1]),
             })
           }
         }
@@ -394,7 +448,6 @@ export async function transformLoadable(
   }
 
   const ms = new MagicString(code)
-  const hoistedImports: string[] = []
 
   const resolvedPaths = await Promise.all(
     orderedTargets.map((target) =>
@@ -417,25 +470,39 @@ export async function transformLoadable(
     }
 
     if (options.ssr) {
-      const varName = `__loadable_${i}`
-      hoistedImports.push(
-        `import * as ${varName} from ${JSON.stringify(target.specifier)};`,
-      )
+      if (target.ssrDisabled) {
+        const descriptor =
+          `{ id: ${idLiteral}, chunkName() { return ${idLiteral}; }, ` +
+          `resolve() { return ${idLiteral}; }, ` +
+          `requireAsync: () => Promise.resolve({}), ` +
+          `requireSync() { return {}; }, ` +
+          `isReady() { return false; } }`
 
-      const descriptor =
-        `{ id: ${idLiteral}, chunkName() { return ${idLiteral}; }, ` +
-        `resolve() { return ${idLiteral}; }, ` +
-        `requireAsync: () => Promise.resolve(${varName}), ` +
-        `requireSync() { return ${varName}; }, ` +
-        `isReady() { return true; } }`
-
-      if (target.kind === 'method') {
-        const propKey = getPropertyKey(target.node, code)
-        if (propKey !== null) {
-          ms.overwrite(target.node.start, target.node.end, `${propKey}: ${descriptor}`)
+        if (target.kind === 'method') {
+          const propKey = getPropertyKey(target.node, code)
+          if (propKey !== null) {
+            ms.overwrite(target.node.start, target.node.end, `${propKey}: ${descriptor}`)
+          }
+        } else {
+          ms.overwrite(target.node.start, target.node.end, descriptor)
         }
       } else {
-        ms.overwrite(target.node.start, target.node.end, descriptor)
+        const specifierLiteral = JSON.stringify(target.specifier)
+        const descriptor =
+          `{ id: ${idLiteral}, chunkName() { return ${idLiteral}; }, ` +
+          `resolve() { return ${idLiteral}; }, ` +
+          `requireAsync: () => Promise.resolve(require(${specifierLiteral})), ` +
+          `requireSync() { return require(${specifierLiteral}); }, ` +
+          `isReady() { return true; } }`
+
+        if (target.kind === 'method') {
+          const propKey = getPropertyKey(target.node, code)
+          if (propKey !== null) {
+            ms.overwrite(target.node.start, target.node.end, `${propKey}: ${descriptor}`)
+          }
+        } else {
+          ms.overwrite(target.node.start, target.node.end, descriptor)
+        }
       }
     } else if (target.kind === 'function') {
       const fnCode = code.slice(target.node.start, target.node.end)
@@ -462,10 +529,6 @@ export async function transformLoadable(
         }
       }
     }
-  }
-
-  if (hoistedImports.length > 0) {
-    ms.prepend(`${hoistedImports.join('\n')}\n`)
   }
 
   return {
