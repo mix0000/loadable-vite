@@ -1,5 +1,5 @@
 import React from 'react'
-import hoistNonReactStaticsModule from 'hoist-non-react-statics'
+import { hoistNonReactStatics } from './hoistNonReactStatics.js'
 import {
   getSyncModule,
   hasSyncModule,
@@ -7,10 +7,6 @@ import {
   setSyncModule,
 } from './registry.js'
 import { Context, type ChunkExtractorLike, invariant } from './sharedInternals.js'
-
-const hoistNonReactStatics =
-  (hoistNonReactStaticsModule as unknown as { default?: typeof hoistNonReactStaticsModule })
-    .default ?? hoistNonReactStaticsModule
 
 type PromiseStatus = 'PENDING' | 'RESOLVED' | 'REJECTED'
 
@@ -114,12 +110,28 @@ interface InnerLoadableState {
   cacheKey: string
 }
 
-function withChunkExtractor(Component: React.ComponentType<any>): React.ComponentType<any> {
-  const LoadableWithChunkExtractor = (props: any) => (
-    <Context.Consumer>
-      {extractor => <Component {...props} __chunkExtractor={extractor} />}
-    </Context.Consumer>
-  )
+type ExtractorConsumerProps = {
+  children: (extractor: ChunkExtractorLike | undefined) => React.ReactNode
+}
+
+function withChunkExtractor<P extends Record<string, any>>(
+  Component: React.ComponentType<P & { __chunkExtractor?: ChunkExtractorLike }>,
+): React.ComponentType<P> {
+  // React's createElement typings do not accept a render-prop function child,
+  // so type the Consumer itself rather than the child argument.
+  const Consumer = Context.Consumer as unknown as React.ComponentType<ExtractorConsumerProps>
+  const LoadableWithChunkExtractor = (props: P) =>
+    React.createElement(
+      Consumer,
+      null,
+      // Consumers receive a render-prop as `children`; React's element typings
+      // only allow ReactNode children, so cast the render function.
+      ((extractor: ChunkExtractorLike | undefined) =>
+        React.createElement(Component, {
+          ...props,
+          __chunkExtractor: extractor,
+        })) as unknown as React.ReactNode,
+    )
   const innerName = Component.displayName || Component.name || 'Loadable'
   LoadableWithChunkExtractor.displayName = `${innerName}WithChunkExtractor`
   return LoadableWithChunkExtractor
@@ -435,7 +447,7 @@ export function createLoadable(config: CreateLoadableConfig): CreateLoadableResu
       }
     }
 
-    const EnhancedInnerLoadable = withChunkExtractor(InnerLoadable)
+    const EnhancedInnerLoadable = withChunkExtractor<any>(InnerLoadable)
 
     const Loadable = React.forwardRef<unknown, InnerLoadableProps<Props>>((props, ref) =>
       React.createElement(EnhancedInnerLoadable, {

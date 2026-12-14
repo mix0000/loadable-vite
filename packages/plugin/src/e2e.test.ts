@@ -627,6 +627,263 @@ async function buildLazyCrashFixtureApp({
   }
 }
 
+interface CodeSplittingConsumerFixture {
+  tmpDir: string
+  clientOutDir: string
+  vendorBundlePath: string
+  vendorSource: string
+}
+
+const CODE_SPLITTING_FILES: Record<string, string> = {
+  'shared-counter.ts': `export function countLabel(count: number): string {
+  return 'Count: ' + count
+}
+`,
+  'shared-format.ts': `export function formatTitle(value: string): string {
+  return value.toUpperCase()
+}
+`,
+  'shared-badge.tsx': `import React from 'react'
+import { countLabel } from './shared-counter'
+import { formatTitle } from './shared-format'
+
+export function SharedBadge({ label, count }: { label: string; count: number }) {
+  return (
+    <span data-testid="shared-badge">
+      {formatTitle(label)}: {countLabel(count)}
+    </span>
+  )
+}
+`,
+  'gamma.lazy.tsx': `import React from 'react'
+import { countLabel } from './shared-counter'
+
+export function Gamma() {
+  return <span data-testid="gamma">{countLabel(3)}</span>
+}
+`,
+  'alpha.lazy.tsx': `import React from 'react'
+import loadable from '@loadable-vite/component'
+import { SharedBadge } from './shared-badge'
+
+const Gamma = loadable(() => import('./gamma.lazy'))
+
+export function Alpha() {
+  return (
+    <section data-testid="alpha">
+      <SharedBadge label="alpha" count={1} />
+      <Gamma />
+    </section>
+  )
+}
+`,
+  'beta.lazy.tsx': `import React from 'react'
+import loadable from '@loadable-vite/component'
+import { SharedBadge } from './shared-badge'
+
+const Gamma = loadable(() => import('./gamma.lazy'))
+
+export function Beta() {
+  return (
+    <section data-testid="beta">
+      <SharedBadge label="beta" count={2} />
+      <Gamma />
+    </section>
+  )
+}
+`,
+  'entry-a.tsx': `import React from 'react'
+import { Alpha } from './alpha.lazy'
+
+export function App() {
+  return <Alpha />
+}
+`,
+  'entry-b.tsx': `import React from 'react'
+import { Beta } from './beta.lazy'
+
+export function App() {
+  return <Beta />
+}
+`,
+}
+
+async function buildCodeSplittingConsumerFixture(): Promise<CodeSplittingConsumerFixture> {
+  const tmpDir = await fs.realpath(
+    await fs.mkdtemp(path.join(os.tmpdir(), 'loadable-vite-code-splitting-')),
+  )
+  tempDirs.push(tmpDir)
+
+  const srcDir = path.join(tmpDir, 'src')
+  await fs.mkdir(srcDir, { recursive: true })
+  await fs.writeFile(
+    path.join(tmpDir, 'package.json'),
+    `${JSON.stringify({ type: 'module' }, null, 2)}\n`,
+  )
+  await Promise.all(
+    Object.entries(CODE_SPLITTING_FILES).map(([fileName, content]) =>
+      fs.writeFile(path.join(srcDir, fileName), content),
+    ),
+  )
+
+  // Self-contained on a fresh checkout: make the single-file vendor bundle from
+  // source instead of depending on a previous `npm run build`.
+  const vendorBundlePath = path.join(tmpDir, 'vendor-loadable-component.js')
+  await build({
+    configFile: false,
+    root: repoRoot,
+    logLevel: 'silent',
+    build: {
+      outDir: tmpDir,
+      emptyOutDir: false,
+      sourcemap: false,
+      minify: false,
+      target: 'es2022',
+      lib: {
+        entry: path.resolve(repoRoot, 'packages/component/src/index.ts'),
+        formats: ['es'],
+        fileName: () => 'vendor-loadable-component.js',
+      },
+      rolldownOptions: {
+        // Keep the forbidden specifiers external so that a regression leaves
+        // them as visible imports instead of silently inlining CJS copies.
+        external: [
+          'react',
+          'react/jsx-runtime',
+          'hoist-non-react-statics',
+          'react-is',
+        ],
+      },
+    },
+  })
+
+  const vendorSource = await fs.readFile(vendorBundlePath, 'utf8')
+
+  const clientOutDir = path.join(tmpDir, 'dist/client')
+  await build({
+    configFile: false,
+    root: tmpDir,
+    logLevel: 'silent',
+    // Classic JSX keeps the consumer's own JSX from importing react/jsx-runtime;
+    // any such import in the output therefore comes from the component vendor.
+    oxc: { jsx: { runtime: 'classic' } },
+    resolve: {
+      alias: {
+        '@loadable-vite/component': vendorBundlePath,
+        react: path.resolve(repoRoot, 'node_modules/react'),
+      },
+    },
+    build: {
+      outDir: clientOutDir,
+      rolldownOptions: {
+        input: {
+          'entry-a': path.join(srcDir, 'entry-a.tsx'),
+          'entry-b': path.join(srcDir, 'entry-b.tsx'),
+        },
+        external: ['react', 'react-is'],
+        output: {
+          format: 'es',
+          codeSplitting: {
+            groups: [
+              {
+                name: 'shared-common',
+                test: /\.(?:[cm]?js|jsx|ts|tsx)$/,
+                tags: ['$initial'],
+                priority: 10,
+                minShareCount: 2,
+                maxModuleSize: 5_000,
+                maxSize: 150_000,
+                includeDependenciesRecursively: false,
+              },
+            ],
+          },
+        },
+      },
+    },
+  })
+
+  return { tmpDir, clientOutDir, vendorBundlePath, vendorSource }
+}
+
+function importSpecifiersOf(source: string): string[] {
+  const specifiers: string[] = []
+  const staticImport =
+    /(?:^|[;\n}])\s*(?:import|export)\s*(?:[^;'"]*?from\s*)?["']([^"']+)["']/g
+
+  for (const match of source.matchAll(staticImport)) {
+    specifiers.push(match[1]!)
+  }
+
+  return specifiers
+}
+
+function findChunkCycle(graph: Map<string, string[]>): string[] | null {
+  const state = new Map<string, 1 | 2>()
+  const stack: string[] = []
+
+  const visit = (node: string): string[] | null => {
+    state.set(node, 1)
+    stack.push(node)
+
+    for (const next of graph.get(node) ?? []) {
+      const nextState = state.get(next)
+
+      if (nextState === 1) {
+        return [...stack.slice(stack.indexOf(next)), next]
+      }
+
+      if (nextState === undefined) {
+        const cycle = visit(next)
+        if (cycle) return cycle
+      }
+    }
+
+    state.set(node, 2)
+    stack.pop()
+    return null
+  }
+
+  for (const node of graph.keys()) {
+    if (!state.has(node)) {
+      const cycle = visit(node)
+      if (cycle) return cycle
+    }
+  }
+
+  return null
+}
+
+async function pathExists(filePath: string): Promise<boolean> {
+  try {
+    await fs.access(filePath)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function listFilesRecursively(
+  dir: string,
+  prefix = '',
+): Promise<string[]> {
+  const entries = await fs.readdir(dir, { withFileTypes: true })
+  const files: string[] = []
+
+  for (const entry of entries) {
+    const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name
+
+    if (entry.isDirectory()) {
+      files.push(
+        ...(await listFilesRecursively(path.join(dir, entry.name), relativePath)),
+      )
+    } else {
+      files.push(relativePath)
+    }
+  }
+
+  return files
+}
+
 describe('@loadable-vite E2E — Vite 8 client + SSR build + hydration', () => {
   it(
     'builds a real Vite 8 app with 3-level nested lazy components, resolveComponent, loadable.lib, ssr: false, and CSS ordering (renderToString + hydration + interactivity)',
@@ -888,6 +1145,99 @@ describe('@loadable-vite E2E — Vite 8 client + SSR build + hydration', () => {
       expect(() => ssrEntry.renderRoute(fixture.manifestCopyPath, 'map')).toThrow(
         'window is not defined',
       )
+    },
+    30_000,
+  )
+
+  it(
+    'regression: single-file component ESM bundle keeps a maxModuleSize consumer free of circular chunks and react/jsx-runtime',
+    async () => {
+      const fixture = await buildCodeSplittingConsumerFixture()
+      const { vendorSource } = fixture
+
+      // 1. The component vendor bundle is plain ESM and depends only on `react`.
+      expect(vendorSource).not.toContain('react/jsx-runtime')
+      expect(vendorSource).not.toContain('hoist-non-react-statics')
+      expect(vendorSource).not.toContain('react-is')
+      expect(importSpecifiersOf(vendorSource)).toEqual(['react'])
+
+      // Built-dist hygiene, when `npm run build` has already produced dist.
+      const builtComponentDist = path.resolve(
+        repoRoot,
+        'packages/component/dist/index.js',
+      )
+      if (await pathExists(builtComponentDist)) {
+        const builtSource = await fs.readFile(builtComponentDist, 'utf8')
+        expect(builtSource).not.toContain('react/jsx-runtime')
+        expect(importSpecifiersOf(builtSource)).toEqual(['react'])
+      }
+
+      const builtServerDist = path.resolve(repoRoot, 'packages/server/dist/index.js')
+      if (await pathExists(builtServerDist)) {
+        const builtSource = await fs.readFile(builtServerDist, 'utf8')
+        expect(builtSource).not.toContain('react/jsx-runtime')
+      }
+
+      // 2. Real Vite 8 consumer build using the dashboard-sdk codeSplitting config.
+      const chunkFiles = (await listFilesRecursively(fixture.clientOutDir)).filter(
+        file => file.endsWith('.js'),
+      )
+      expect(chunkFiles.length).toBeGreaterThan(1)
+
+      const chunkSources = new Map<string, string>()
+      await Promise.all(
+        chunkFiles.map(async file => {
+          chunkSources.set(
+            file,
+            await fs.readFile(path.join(fixture.clientOutDir, ...file.split('/')), 'utf8'),
+          )
+        }),
+      )
+
+      const graph = new Map<string, string[]>()
+      const componentChunks = new Set<string>()
+
+      for (const [file, source] of chunkSources) {
+        expect(source, `${file} must not import react/jsx-runtime`).not.toContain(
+          'react/jsx-runtime',
+        )
+
+        const specifiers = importSpecifiersOf(source)
+        expect(specifiers, `${file} forbidden imports`).not.toContain(
+          'react/jsx-runtime',
+        )
+        expect(specifiers, `${file} forbidden imports`).not.toContain(
+          'hoist-non-react-statics',
+        )
+        expect(specifiers, `${file} forbidden imports`).not.toContain('react-is')
+
+        if (source.includes('__chunkExtractor')) {
+          componentChunks.add(file)
+        }
+
+        const edges: string[] = []
+
+        for (const specifier of specifiers) {
+          if (!specifier.startsWith('.')) continue
+
+          const [cleanSpecifier] = specifier.split(/[?#]/)
+          const resolved = path.posix.normalize(
+            path.posix.join(path.posix.dirname(file), cleanSpecifier!),
+          )
+
+          if (chunkSources.has(resolved)) {
+            edges.push(resolved)
+          }
+        }
+
+        graph.set(file, edges)
+      }
+
+      // The component runtime is really in the consumer output...
+      expect(componentChunks.size).toBeGreaterThan(0)
+      // ...and the generated chunk graph is acyclic (the historical
+      // `TypeError: u is not a function` was caused by circular chunks).
+      expect(findChunkCycle(graph)).toBeNull()
     },
     30_000,
   )
