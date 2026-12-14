@@ -13,5 +13,5 @@ export function ChunkExtractorManager({
   extractor,
   children,
 }: ChunkExtractorManagerProps): React.ReactElement {
-  return <Context.Provider value={extractor}>{children}</Context.Provider>
+  return React.createElement(Context.Provider, { value: extractor }, children)
 }
