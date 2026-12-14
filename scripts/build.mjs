@@ -15,7 +15,7 @@ const packages = [
     name: 'component',
     entry: 'packages/component/src/index.ts',
     outDir: 'packages/component/dist',
-    external: ['react'],
+    external: ['react', 'hoist-non-react-statics'],
   },
   {
     name: 'server',

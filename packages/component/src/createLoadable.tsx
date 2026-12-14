@@ -1,5 +1,5 @@
 import React from 'react'
-import { hoistNonReactStatics } from './hoistNonReactStatics.js'
+import hoistNonReactStaticsModule from 'hoist-non-react-statics'
 import {
   getSyncModule,
   hasSyncModule,
@@ -7,6 +7,10 @@ import {
   setSyncModule,
 } from './registry.js'
 import { Context, type ChunkExtractorLike, invariant } from './sharedInternals.js'
+
+const hoistNonReactStatics =
+  (hoistNonReactStaticsModule as unknown as { default?: typeof hoistNonReactStaticsModule })
+    .default ?? hoistNonReactStaticsModule
 
 type PromiseStatus = 'PENDING' | 'RESOLVED' | 'REJECTED'
 
