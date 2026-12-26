@@ -56,12 +56,19 @@ export function loadableVitePlugin(options: LoadableVitePluginOptions = {}): Plu
     enforce: 'pre',
 
     config(userConfig, env) {
-      if (env.command !== 'build') return undefined
-      if (env.isSsrBuild || Boolean(userConfig.build?.ssr)) return undefined
-      if (options.manifest === false) return undefined
-      if (options.manifest === undefined && userConfig.build?.manifest) return undefined
+      const baseConfig = {
+        resolve: { dedupe: ['@loadable-vite/component'] },
+      }
 
-      return { build: { manifest: options.manifest ?? true } }
+      if (env.command !== 'build') return baseConfig
+      if (env.isSsrBuild || Boolean(userConfig.build?.ssr)) return baseConfig
+      if (options.manifest === false) return baseConfig
+      if (options.manifest === undefined && userConfig.build?.manifest) return baseConfig
+
+      return {
+        ...baseConfig,
+        build: { manifest: options.manifest ?? true },
+      }
     },
 
     configResolved(config) {
