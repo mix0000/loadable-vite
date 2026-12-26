@@ -381,7 +381,6 @@ describe('@loadable-vite/plugin — Vite 8 plugin hooks', () => {
       { build: { ssr: true } },
       { command: 'build', mode: 'production', isSsrBuild: true },
     )
-    // SSR builds still get the dedupe patch, but never touch build.manifest.
     expect(ssrPatch).toMatchObject({
       resolve: { dedupe: ['@loadable-vite/component'] },
     })
