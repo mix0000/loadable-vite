@@ -56,12 +56,28 @@ export function loadableVitePlugin(options: LoadableVitePluginOptions = {}): Plu
     enforce: 'pre',
 
     config(userConfig, env) {
-      if (env.command !== 'build') return undefined
-      if (env.isSsrBuild || Boolean(userConfig.build?.ssr)) return undefined
-      if (options.manifest === false) return undefined
-      if (options.manifest === undefined && userConfig.build?.manifest) return undefined
+      // Always dedupe @loadable-vite/component so nested installs, symlinks,
+      // or separate client/SSR builds can never load more than one copy of the
+      // package (and therefore only ever share a single React Context).
+      const result: {
+        resolve: { dedupe: string[] }
+        build?: { manifest: boolean | string }
+      } = {
+        resolve: { dedupe: ['@loadable-vite/component'] },
+      }
 
-      return { build: { manifest: options.manifest ?? true } }
+      const enableManifest =
+        env.command === 'build' &&
+        !env.isSsrBuild &&
+        !Boolean(userConfig.build?.ssr) &&
+        options.manifest !== false &&
+        !(options.manifest === undefined && userConfig.build?.manifest)
+
+      if (enableManifest) {
+        result.build = { manifest: options.manifest ?? true }
+      }
+
+      return result
     },
 
     configResolved(config) {

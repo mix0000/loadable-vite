@@ -372,6 +372,7 @@ describe('@loadable-vite/plugin — Vite 8 plugin hooks', () => {
       { command: 'build', mode: 'production', isSsrBuild: false },
     )
     expect(clientPatch).toMatchObject({
+      resolve: { dedupe: ['@loadable-vite/component'] },
       build: { manifest: true },
     })
 
@@ -380,7 +381,11 @@ describe('@loadable-vite/plugin — Vite 8 plugin hooks', () => {
       { build: { ssr: true } },
       { command: 'build', mode: 'production', isSsrBuild: true },
     )
-    expect(ssrPatch).toBeUndefined()
+    // SSR builds still get the dedupe patch, but never touch build.manifest.
+    expect(ssrPatch).toMatchObject({
+      resolve: { dedupe: ['@loadable-vite/component'] },
+    })
+    expect(ssrPatch).not.toHaveProperty('build')
   })
 
   it('respects manifest: false option', () => {
@@ -391,7 +396,10 @@ describe('@loadable-vite/plugin — Vite 8 plugin hooks', () => {
       { build: {} },
       { command: 'build', mode: 'production', isSsrBuild: false },
     )
-    expect(patch).toBeUndefined()
+    expect(patch).toMatchObject({
+      resolve: { dedupe: ['@loadable-vite/component'] },
+    })
+    expect(patch).not.toHaveProperty('build')
   })
 
   it('respects custom manifest filename string option', () => {
@@ -403,7 +411,41 @@ describe('@loadable-vite/plugin — Vite 8 plugin hooks', () => {
       { command: 'build', mode: 'production', isSsrBuild: false },
     )
     expect(patch).toMatchObject({
+      resolve: { dedupe: ['@loadable-vite/component'] },
       build: { manifest: 'custom-manifest.json' },
+    })
+  })
+
+  it('always dedupes @loadable-vite/component on dev, client build, and SSR build', () => {
+    const plugin = loadableVitePlugin()
+    const configHook = typeof plugin.config === 'function' ? plugin.config : plugin.config?.handler
+    expect(configHook).toBeTypeOf('function')
+
+    const devPatch = configHook?.call(
+      {} as never,
+      {},
+      { command: 'serve', mode: 'development' },
+    )
+    expect(devPatch).toMatchObject({
+      resolve: { dedupe: expect.arrayContaining(['@loadable-vite/component']) },
+    })
+
+    const clientPatch = configHook?.call(
+      {} as never,
+      { build: {} },
+      { command: 'build', mode: 'production', isSsrBuild: false },
+    )
+    expect(clientPatch).toMatchObject({
+      resolve: { dedupe: expect.arrayContaining(['@loadable-vite/component']) },
+    })
+
+    const ssrPatch = configHook?.call(
+      {} as never,
+      { build: { ssr: true } },
+      { command: 'build', mode: 'production', isSsrBuild: true },
+    )
+    expect(ssrPatch).toMatchObject({
+      resolve: { dedupe: expect.arrayContaining(['@loadable-vite/component']) },
     })
   })
 
