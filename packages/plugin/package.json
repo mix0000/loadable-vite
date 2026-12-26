@@ -13,8 +13,25 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
+  "keywords": [
+    "loadable",
+    "loadable-components",
+    "vite",
+    "vite-8",
+    "vite-plugin",
+    "rolldown",
+    "oxc",
+    "react",
+    "code-splitting",
+    "ssr"
+  ],
+  "homepage": "https://github.com/mix0000/loadable-vite#readme",
+  "bugs": {
+    "url": "https://github.com/mix0000/loadable-vite/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/mix0000/loadable-vite.git",
