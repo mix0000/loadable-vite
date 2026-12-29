@@ -69,6 +69,7 @@ interface ClientEntry {
     container: HTMLElement,
     options?: {
       namespace?: string
+      route?: string
       onRecoverableError?: (error: unknown) => void
     },
   ): Promise<ClientRoot>
@@ -386,13 +387,13 @@ function installJsdomGlobals(dom: JSDOM): () => void {
 }
 
 async function withJsdomHydration(
-  rendered: RenderedResult,
+  rendered: Pick<RenderedResult, 'html' | 'styleTags' | 'scriptTags'>,
   clientEntryFile: string,
   run: (context: {
     container: HTMLElement
     waitForCondition: typeof waitForCondition
   }) => Promise<void>,
-  mountOptions: { namespace?: string } = {},
+  mountOptions: { namespace?: string; route?: string } = {},
 ) {
   const dom = new JSDOM(
     `<!doctype html><html><head>${rendered.styleTags}</head><body><div id="root">${rendered.html}</div>${rendered.scriptTags}</body></html>`,
@@ -432,7 +433,7 @@ async function withJsdomHydration(
     }
 
     root = await clientEntry.mount(container, {
-      namespace: mountOptions.namespace,
+      ...mountOptions,
       onRecoverableError: error => recoverableErrors.push(error),
     })
 
@@ -1374,9 +1375,15 @@ describe('@loadable-vite E2E — shared, manual-grouped, and entry-inlined loada
         pathToFileURL(fixture.ssrEntryFile).href
       )) as ManualGroupSsrEntry
 
-      for (const [route, expectedText, expectedChunk, expectedCssSelectors] of [
-        ['grouped-a', 'Grouped A OK (Transitive Dep OK)', 'src/GroupedA.tsx', ['.grouped-a', '.shared-dep']],
-        ['grouped-b', 'Grouped B OK', 'src/GroupedB.tsx', ['.grouped-b']],
+      for (const [route, expectedText, expectedChunk, expectedTestId, expectedCssSelectors] of [
+        [
+          'grouped-a',
+          'Grouped A OK (Transitive Dep OK)',
+          'src/GroupedA.tsx',
+          'grouped-a',
+          ['.grouped-a', '.shared-dep'],
+        ],
+        ['grouped-b', 'Grouped B OK', 'src/GroupedB.tsx', 'grouped-b', ['.grouped-b']],
       ] as const) {
         const rendered = ssrEntry.renderRoute(fixture.manifestCopyPath, route)
 
@@ -1398,6 +1405,21 @@ describe('@loadable-vite E2E — shared, manual-grouped, and entry-inlined loada
         }
         expect(rendered.scriptTags).toContain(defaultManifest[expectedChunk]!.file)
         expect(rendered.linkTags).toContain(defaultManifest[expectedChunk]!.file)
+
+        const hydration = await withJsdomHydration(
+          rendered,
+          fixture.clientEntryFile,
+          async ({ container }) => {
+            // Allow React 18's async hydrateRoot commit to complete before unmounting.
+            await new Promise(resolve => setTimeout(resolve, 20))
+            expect(
+              container.querySelector(`[data-testid="${expectedTestId}"]`)?.textContent,
+            ).toBe(expectedText)
+          },
+          { route },
+        )
+        expect(hydration.recoverableErrors).toEqual([])
+        expect(hydration.consoleErrors).toEqual([])
       }
     },
     30_000,
@@ -1449,6 +1471,20 @@ describe('@loadable-vite E2E — shared, manual-grouped, and entry-inlined loada
         ),
       )
       expect(cssContents.join('\n')).toContain('.inlined-banner')
+
+      const hydration = await withJsdomHydration(
+        rendered,
+        fixture.clientEntryFile,
+        async ({ container }) => {
+          await new Promise(resolve => setTimeout(resolve, 20))
+          expect(
+            container.querySelector('[data-testid="inlined-banner"]')?.textContent,
+          ).toBe('Inlined Banner v1')
+        },
+        { route: 'inlined' },
+      )
+      expect(hydration.recoverableErrors).toEqual([])
+      expect(hydration.consoleErrors).toEqual([])
     },
     30_000,
   )
