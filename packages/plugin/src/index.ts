@@ -1,6 +1,11 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { Plugin } from 'vite'
+import {
+  augmentManifestWithDynamicModules,
+  getManifestRelativePath,
+  type ViteManifest,
+} from './manifest.js'
 import { transformLoadable } from './transform.js'
 
 export interface LoadableSignature {
@@ -130,6 +135,50 @@ export function loadableVitePlugin(options: LoadableVitePluginOptions = {}): Plu
       },
     },
 
+    generateBundle: {
+      order: 'post',
+      handler(_outputOptions, bundle) {
+        const env = (
+          this as {
+            environment?: {
+              config?: { consumer?: string; build?: { manifest?: boolean | string } }
+              manifest?: ViteManifest
+            }
+          }
+        ).environment
+
+        const ssr = Boolean(
+          env?.config?.consumer ? env.config.consumer === 'server' : isSsrBuild,
+        )
+        if (ssr) return
+
+        const manifestConfig = env?.config?.build?.manifest ?? resolvedManifest
+        if (!manifestConfig) return
+
+        const manifestRel = getManifestRelativePath(manifestConfig)
+        const manifestAsset = bundle[manifestRel]
+        if (!manifestAsset || manifestAsset.type !== 'asset') return
+
+        const rawSource =
+          typeof manifestAsset.source === 'string'
+            ? manifestAsset.source
+            : Buffer.from(manifestAsset.source).toString('utf8')
+
+        const manifest = JSON.parse(rawSource) as ViteManifest
+        const changed = augmentManifestWithDynamicModules(manifest, bundle, {
+          root: resolvedRoot,
+          getModuleInfo: (id) => this.getModuleInfo?.(id),
+        })
+
+        if (!changed) return
+
+        manifestAsset.source = JSON.stringify(manifest, null, 2)
+        if (env && 'manifest' in env) {
+          env.manifest = manifest
+        }
+      },
+    },
+
     async writeBundle(outputOptions) {
       if (!options.manifestOutput || isSsrBuild || !resolvedManifest) return
 
@@ -138,8 +187,7 @@ export function loadableVitePlugin(options: LoadableVitePluginOptions = {}): Plu
         (path.isAbsolute(resolvedOutDir)
           ? resolvedOutDir
           : path.resolve(resolvedRoot, resolvedOutDir))
-      const manifestRel =
-        typeof resolvedManifest === 'string' ? resolvedManifest : '.vite/manifest.json'
+      const manifestRel = getManifestRelativePath(resolvedManifest)
       const srcPath = path.resolve(outDir, manifestRel)
       const destPath = path.isAbsolute(options.manifestOutput)
         ? options.manifestOutput
