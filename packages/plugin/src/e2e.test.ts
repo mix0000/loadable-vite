@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { JSDOM } from 'jsdom'
-import { build } from 'vite'
+import { build, createBuilder } from 'vite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { loadableVitePlugin } from './index.js'
 
@@ -69,6 +69,7 @@ interface ClientEntry {
     container: HTMLElement,
     options?: {
       namespace?: string
+      route?: string
       onRecoverableError?: (error: unknown) => void
     },
   ): Promise<ClientRoot>
@@ -386,13 +387,13 @@ function installJsdomGlobals(dom: JSDOM): () => void {
 }
 
 async function withJsdomHydration(
-  rendered: RenderedResult,
+  rendered: Pick<RenderedResult, 'html' | 'styleTags' | 'scriptTags'>,
   clientEntryFile: string,
   run: (context: {
     container: HTMLElement
     waitForCondition: typeof waitForCondition
   }) => Promise<void>,
-  mountOptions: { namespace?: string } = {},
+  mountOptions: { namespace?: string; route?: string } = {},
 ) {
   const dom = new JSDOM(
     `<!doctype html><html><head>${rendered.styleTags}</head><body><div id="root">${rendered.html}</div>${rendered.scriptTags}</body></html>`,
@@ -432,7 +433,7 @@ async function withJsdomHydration(
     }
 
     root = await clientEntry.mount(container, {
-      namespace: mountOptions.namespace,
+      ...mountOptions,
       onRecoverableError: error => recoverableErrors.push(error),
     })
 
@@ -888,6 +889,725 @@ describe('@loadable-vite E2E — Vite 8 client + SSR build + hydration', () => {
       expect(() => ssrEntry.renderRoute(fixture.manifestCopyPath, 'map')).toThrow(
         'window is not defined',
       )
+    },
+    30_000,
+  )
+})
+
+interface MergedChunksFixtureApp {
+  tmpDir: string
+  clientOutDir: string
+  ssrOutDir: string
+  defaultManifestPath: string
+  manifestCopyPath: string
+  ssrEntryFile: string
+  clientEntryFile: string
+}
+
+type SharedFixtureRoute = 'sub-only' | 'inlined'
+
+interface SharedFixtureSsrEntry {
+  renderRoute(
+    manifestFile: string,
+    route: SharedFixtureRoute,
+  ): {
+    html: string
+    chunks: string[]
+    styleTags: string
+    scriptTags: string
+    linkTags: string
+    autoEntrypoints: string[]
+  }
+}
+
+type ManualGroupRoute = 'grouped-a' | 'grouped-b'
+
+interface ManualGroupSsrEntry {
+  renderRoute(
+    manifestFile: string,
+    route: ManualGroupRoute,
+  ): {
+    html: string
+    chunks: string[]
+    styleTags: string
+    scriptTags: string
+    linkTags: string
+    autoEntrypoints: string[]
+  }
+}
+
+const SHARED_CHUNK_FIXTURE_FILES: Record<string, string> = {
+  'shared-dep.css': `.shared-dep { font-weight: 700; }\n`,
+  'sharedDep.ts': `import './shared-dep.css'
+export const SHARED_DEP_LABEL = 'Transitive Dep OK'
+`,
+  'shared-helper.css': `.shared-helper { letter-spacing: 1px; }\n`,
+  'sharedHelper.ts': `import './shared-helper.css'
+export const HELPER_TAG = 'HelperTag'
+`,
+  'shared-widget.css': `.shared-widget { color: crimson; }\n`,
+  'SharedWidget.tsx': `import { SHARED_DEP_LABEL } from './sharedDep'
+import './shared-widget.css'
+
+export default function SharedWidget() {
+  return (
+    <div data-testid="shared-widget" className="shared-widget shared-dep">
+      {\`Shared Widget (\${SHARED_DEP_LABEL})\`}
+    </div>
+  )
+}
+`,
+  'sub-page.css': `.sub-page { padding: 12px; }\n`,
+  'SubPage.tsx': `import loadable from '@loadable-vite/component'
+import './sub-page.css'
+
+const SharedWidget = loadable(() => import('./SharedWidget'))
+
+export default function SubPage() {
+  return (
+    <article data-testid="sub-page" className="sub-page">
+      <SharedWidget />
+    </article>
+  )
+}
+`,
+  'parent-a.css': `.parent-a { background: beige; }\n`,
+  'ParentA.tsx': `import loadable from '@loadable-vite/component'
+import SharedWidget from './SharedWidget'
+import { HELPER_TAG } from './sharedHelper'
+import './parent-a.css'
+
+const SubPage = loadable(() => import('./SubPage'))
+
+export default function ParentA({ showSub = false }: { showSub?: boolean }) {
+  return (
+    <section data-testid="parent-a" className="parent-a" data-helper={HELPER_TAG}>
+      <SharedWidget />
+      {showSub && <SubPage />}
+    </section>
+  )
+}
+`,
+  'parent-b.css': `.parent-b { background: lavender; }\n`,
+  'ParentB.tsx': `import SharedWidget from './SharedWidget'
+import { HELPER_TAG } from './sharedHelper'
+import './parent-b.css'
+
+export default function ParentB() {
+  return (
+    <section data-testid="parent-b" className="parent-b" data-helper={HELPER_TAG}>
+      <SharedWidget />
+    </section>
+  )
+}
+`,
+  'dep-consumer.css': `.dep-consumer { color: teal; }\n`,
+  'DepConsumer.tsx': `import { SHARED_DEP_LABEL } from './sharedDep'
+import './dep-consumer.css'
+
+export default function DepConsumer() {
+  return (
+    <div data-testid="dep-consumer" className="dep-consumer">
+      {SHARED_DEP_LABEL}
+    </div>
+  )
+}
+`,
+  'inlined-banner.css': `.inlined-banner { padding: 4px; }\n`,
+  'InlinedBanner.tsx': `import './inlined-banner.css'
+
+export const BANNER_VERSION = 'v1'
+
+export default function InlinedBanner() {
+  return (
+    <header data-testid="inlined-banner" className="inlined-banner">
+      {\`Inlined Banner \${BANNER_VERSION}\`}
+    </header>
+  )
+}
+`,
+  'App.tsx': `import loadable from '@loadable-vite/component'
+import { BANNER_VERSION } from './InlinedBanner'
+
+const ParentA = loadable(() => import('./ParentA'))
+const ParentB = loadable(() => import('./ParentB'))
+const DepConsumer = loadable(() => import('./DepConsumer'))
+const InlinedBanner = loadable(() => import('./InlinedBanner'))
+
+export type AppRoute = 'parent-a' | 'parent-b' | 'dep-consumer' | 'inlined'
+
+export function App({ route }: { route: AppRoute }) {
+  return (
+    <main data-banner-version={BANNER_VERSION}>
+      {route === 'parent-a' && <ParentA showSub />}
+      {route === 'parent-b' && <ParentB />}
+      {route === 'dep-consumer' && <DepConsumer />}
+      {route === 'inlined' && <InlinedBanner />}
+    </main>
+  )
+}
+`,
+  'entry-client.tsx': `import { hydrateRoot } from 'react-dom/client'
+import { loadableReady } from '@loadable-vite/component'
+import { App, type AppRoute } from './App'
+
+export async function mount(
+  container: HTMLElement,
+  options: { route: AppRoute; onRecoverableError?: (error: unknown) => void },
+) {
+  await loadableReady()
+  return hydrateRoot(container, <App route={options.route} />, {
+    onRecoverableError: options.onRecoverableError,
+  })
+}
+`,
+  'entry-server.tsx': `import { renderToString } from 'react-dom/server'
+import { ChunkExtractor } from '@loadable-vite/server'
+import { App } from './App'
+import SubPage from './SubPage'
+
+export function renderRoute(manifestFile: string, route: 'sub-only' | 'inlined') {
+  const autoExtractor = new ChunkExtractor({ manifestFile })
+  const extractor = new ChunkExtractor({
+    manifestFile,
+    entrypoints: 'src/entry-client.tsx',
+    publicPath: '/',
+  })
+  const element = route === 'sub-only' ? <SubPage /> : <App route="inlined" />
+  const html = renderToString(extractor.collectChunks(element))
+  return {
+    html,
+    chunks: extractor.chunks,
+    styleTags: extractor.getStyleTags(),
+    scriptTags: extractor.getScriptTags({ type: 'module' }),
+    linkTags: extractor.getLinkTags(),
+    autoEntrypoints: autoExtractor.entrypoints,
+  }
+}
+`,
+}
+
+const MANUAL_GROUP_FIXTURE_FILES: Record<string, string> = {
+  'shared-dep.css': `.shared-dep { font-weight: 700; }\n`,
+  'sharedDep.ts': `import './shared-dep.css'
+export const SHARED_DEP_LABEL = 'Transitive Dep OK'
+`,
+  'dep-consumer.css': `.dep-consumer { color: teal; }\n`,
+  'DepConsumer.tsx': `import { SHARED_DEP_LABEL } from './sharedDep'
+import './dep-consumer.css'
+
+export default function DepConsumer() {
+  return <div className="dep-consumer">{SHARED_DEP_LABEL}</div>
+}
+`,
+  'grouped-a.css': `.grouped-a { color: navy; }\n`,
+  'GroupedA.tsx': `import { SHARED_DEP_LABEL } from './sharedDep'
+import './grouped-a.css'
+
+export default function GroupedA() {
+  return (
+    <div data-testid="grouped-a" className="grouped-a">
+      {\`Grouped A OK (\${SHARED_DEP_LABEL})\`}
+    </div>
+  )
+}
+`,
+  'grouped-b.css': `.grouped-b { color: olive; }\n`,
+  'GroupedB.tsx': `import './grouped-b.css'
+
+export default function GroupedB() {
+  return (
+    <div data-testid="grouped-b" className="grouped-b">
+      Grouped B OK
+    </div>
+  )
+}
+`,
+  'App.tsx': `import loadable from '@loadable-vite/component'
+
+const GroupedA = loadable(() => import('./GroupedA'))
+const GroupedB = loadable(() => import('./GroupedB'))
+const DepConsumer = loadable(() => import('./DepConsumer'))
+
+export type GroupRoute = 'grouped-a' | 'grouped-b' | 'dep-consumer'
+
+export function App({ route }: { route: GroupRoute }) {
+  return (
+    <main>
+      {route === 'grouped-a' && <GroupedA />}
+      {route === 'grouped-b' && <GroupedB />}
+      {route === 'dep-consumer' && <DepConsumer />}
+    </main>
+  )
+}
+`,
+  'entry-client.tsx': `import { hydrateRoot } from 'react-dom/client'
+import { loadableReady } from '@loadable-vite/component'
+import { App, type GroupRoute } from './App'
+
+export async function mount(
+  container: HTMLElement,
+  options: { route: GroupRoute; onRecoverableError?: (error: unknown) => void },
+) {
+  await loadableReady()
+  return hydrateRoot(container, <App route={options.route} />, {
+    onRecoverableError: options.onRecoverableError,
+  })
+}
+`,
+  'entry-server.tsx': `import { renderToString } from 'react-dom/server'
+import { ChunkExtractor } from '@loadable-vite/server'
+import { App, type GroupRoute } from './App'
+
+export function renderRoute(manifestFile: string, route: GroupRoute) {
+  const autoExtractor = new ChunkExtractor({ manifestFile })
+  const extractor = new ChunkExtractor({
+    manifestFile,
+    entrypoints: 'src/entry-client.tsx',
+    publicPath: '/',
+  })
+  const html = renderToString(extractor.collectChunks(<App route={route} />))
+  return {
+    html,
+    chunks: extractor.chunks,
+    styleTags: extractor.getStyleTags(),
+    scriptTags: extractor.getScriptTags({ type: 'module' }),
+    linkTags: extractor.getLinkTags(),
+    autoEntrypoints: autoExtractor.entrypoints,
+  }
+}
+`,
+}
+
+async function buildCustomFixtureApp(
+  prefix: string,
+  files: Record<string, string>,
+  extraClientOutput?: Record<string, unknown>,
+): Promise<MergedChunksFixtureApp> {
+  const tmpDir = await fs.realpath(
+    await fs.mkdtemp(path.join(os.tmpdir(), prefix)),
+  )
+  tempDirs.push(tmpDir)
+
+  const srcDir = path.join(tmpDir, 'src')
+  await fs.mkdir(srcDir, { recursive: true })
+  await fs.writeFile(
+    path.join(tmpDir, 'package.json'),
+    `${JSON.stringify({ type: 'module' }, null, 2)}\n`,
+  )
+
+  await Promise.all(
+    Object.entries(files).map(([fileName, content]) =>
+      fs.writeFile(path.join(srcDir, fileName), content),
+    ),
+  )
+
+  const clientOutDir = path.join(tmpDir, 'dist/client')
+  const ssrOutDir = path.join(tmpDir, 'dist/server')
+  const defaultManifestPath = path.join(clientOutDir, '.vite/manifest.json')
+  const manifestCopyPath = path.join(tmpDir, 'dist/loadable-manifest.json')
+
+  const sharedAlias = {
+    '@loadable-vite/component': path.resolve(repoRoot, 'packages/component/src/index.ts'),
+    '@loadable-vite/server': path.resolve(repoRoot, 'packages/server/src/index.ts'),
+    react: path.resolve(repoRoot, 'node_modules/react'),
+    'react-dom': path.resolve(repoRoot, 'node_modules/react-dom'),
+  }
+
+  await build({
+    root: tmpDir,
+    logLevel: 'silent',
+    resolve: { alias: sharedAlias },
+    plugins: [loadableVitePlugin({ manifestOutput: manifestCopyPath })],
+    build: {
+      outDir: clientOutDir,
+      rolldownOptions: {
+        input: path.join(srcDir, 'entry-client.tsx'),
+        preserveEntrySignatures: 'exports-only',
+        ...(extraClientOutput ? { output: extraClientOutput } : {}),
+      },
+    },
+  })
+
+  await build({
+    root: tmpDir,
+    logLevel: 'silent',
+    resolve: { alias: sharedAlias },
+    ssr: { noExternal: true },
+    plugins: [loadableVitePlugin()],
+    build: {
+      ssr: path.join(srcDir, 'entry-server.tsx'),
+      outDir: ssrOutDir,
+    },
+  })
+
+  const manifestJson = JSON.parse(
+    await fs.readFile(defaultManifestPath, 'utf8'),
+  ) as ViteManifest
+  const clientEntry = manifestJson['src/entry-client.tsx']
+
+  if (!clientEntry) {
+    throw new Error('Custom fixture: client entry missing from Vite manifest')
+  }
+
+  return {
+    tmpDir,
+    clientOutDir,
+    ssrOutDir,
+    defaultManifestPath,
+    manifestCopyPath,
+    clientEntryFile: path.join(clientOutDir, clientEntry.file),
+    ssrEntryFile: path.join(ssrOutDir, 'entry-server.js'),
+  }
+}
+
+describe('@loadable-vite E2E — shared, manual-grouped, and entry-inlined loadable targets (issue #10)', () => {
+  it(
+    'resolves CSS, JS, and transitive imports for a loadable() target folded into a shared chunk without codeSplitting config',
+    async () => {
+      const fixture = await buildCustomFixtureApp(
+        'loadable-vite-shared-chunk-',
+        SHARED_CHUNK_FIXTURE_FILES,
+      )
+      const defaultManifest = JSON.parse(
+        await fs.readFile(fixture.defaultManifestPath, 'utf8'),
+      ) as ViteManifest
+      const copiedManifest = JSON.parse(
+        await fs.readFile(fixture.manifestCopyPath, 'utf8'),
+      ) as ViteManifest
+
+      // Confirm Rolldown folded SharedWidget into a shared non-dynamic chunk (an `_*.js` key exists).
+      const sharedChunkKeys = Object.keys(defaultManifest).filter(
+        key => key.startsWith('_') && key.endsWith('.js'),
+      )
+      expect(sharedChunkKeys.length).toBeGreaterThan(0)
+
+      // Both .vite/manifest.json and manifestOutput must contain the shared loadable target.
+      expect(defaultManifest['src/SharedWidget.tsx']).toBeDefined()
+      expect(copiedManifest['src/SharedWidget.tsx']).toEqual(
+        defaultManifest['src/SharedWidget.tsx'],
+      )
+
+      const sharedEntry = defaultManifest['src/SharedWidget.tsx']!
+      expect(sharedEntry.file).toMatch(/\.js$/)
+      expect(sharedEntry.isDynamicEntry).toBe(true)
+      expect(sharedEntry.isEntry).toBeUndefined()
+
+      const ssrEntry = (await import(
+        pathToFileURL(fixture.ssrEntryFile).href
+      )) as SharedFixtureSsrEntry
+
+      // Render ONLY SubPage -> SharedWidget (ParentA and ParentB are not rendered).
+      const rendered = ssrEntry.renderRoute(fixture.manifestCopyPath, 'sub-only')
+
+      expect(rendered.html).toContain('Shared Widget (Transitive Dep OK)')
+      expect(rendered.chunks).toEqual(['src/SharedWidget.tsx'])
+      expect(rendered.autoEntrypoints).toEqual(['src/entry-client.tsx'])
+
+      // Both SharedWidget's own CSS and its transitive sharedDep CSS must be emitted.
+      const styleHrefs = [...rendered.styleTags.matchAll(/href="([^"]+)"/g)].map(
+        match => match[1]!,
+      )
+      const cssContents = await Promise.all(
+        styleHrefs.map(href =>
+          fs.readFile(path.join(fixture.clientOutDir, href.replace(/^\//, '')), 'utf8'),
+        ),
+      )
+      const combinedCss = cssContents.join('\n')
+      expect(combinedCss).toContain('.shared-widget')
+      expect(combinedCss).toContain('.shared-dep')
+      expect(combinedCss).not.toContain('.parent-a')
+      expect(combinedCss).not.toContain('.parent-b')
+
+      // Transitive dep CSS must precede SharedWidget's CSS when split into separate files.
+      const depCssIdx = cssContents.findIndex(css => css.includes('.shared-dep'))
+      const widgetCssIdx = cssContents.findIndex(css => css.includes('.shared-widget'))
+      expect(depCssIdx).toBeGreaterThanOrEqual(0)
+      expect(widgetCssIdx).toBeGreaterThanOrEqual(0)
+      expect(depCssIdx).toBeLessThanOrEqual(widgetCssIdx)
+
+      // SharedWidget's JS chunk must be included in script tags and modulepreload links.
+      expect(rendered.scriptTags).toContain(sharedEntry.file)
+      expect(rendered.linkTags).toContain(sharedEntry.file)
+      expect(rendered.linkTags).toContain('rel="preload" as="style"')
+    },
+    30_000,
+  )
+
+  it(
+    'resolves CSS, JS, and transitive imports for loadable() targets merged into a manual codeSplitting group',
+    async () => {
+      const fixture = await buildCustomFixtureApp(
+        'loadable-vite-manual-group-',
+        MANUAL_GROUP_FIXTURE_FILES,
+        {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'ui-group',
+                test: /src[\\/](GroupedA|GroupedB)\.(tsx|css)$/,
+              },
+            ],
+          },
+        },
+      )
+      const defaultManifest = JSON.parse(
+        await fs.readFile(fixture.defaultManifestPath, 'utf8'),
+      ) as ViteManifest
+      const copiedManifest = JSON.parse(
+        await fs.readFile(fixture.manifestCopyPath, 'utf8'),
+      ) as ViteManifest
+
+      expect(defaultManifest['src/GroupedA.tsx']).toBeDefined()
+      expect(defaultManifest['src/GroupedB.tsx']).toBeDefined()
+      expect(copiedManifest['src/GroupedA.tsx']).toEqual(defaultManifest['src/GroupedA.tsx'])
+      expect(copiedManifest['src/GroupedB.tsx']).toEqual(defaultManifest['src/GroupedB.tsx'])
+
+      // Both targets should point to the same manual ui-group chunk.
+      expect(defaultManifest['src/GroupedA.tsx']!.file).toMatch(/ui-group-[^/]+\.js$/)
+      expect(defaultManifest['src/GroupedB.tsx']!.file).toBe(
+        defaultManifest['src/GroupedA.tsx']!.file,
+      )
+      expect(defaultManifest['src/GroupedA.tsx']!.isDynamicEntry).toBe(true)
+      expect(defaultManifest['src/GroupedB.tsx']!.isDynamicEntry).toBe(true)
+
+      const ssrEntry = (await import(
+        pathToFileURL(fixture.ssrEntryFile).href
+      )) as ManualGroupSsrEntry
+
+      for (const [route, expectedText, expectedChunk, expectedTestId, expectedCssSelectors] of [
+        [
+          'grouped-a',
+          'Grouped A OK (Transitive Dep OK)',
+          'src/GroupedA.tsx',
+          'grouped-a',
+          ['.grouped-a', '.shared-dep'],
+        ],
+        ['grouped-b', 'Grouped B OK', 'src/GroupedB.tsx', 'grouped-b', ['.grouped-b']],
+      ] as const) {
+        const rendered = ssrEntry.renderRoute(fixture.manifestCopyPath, route)
+
+        expect(rendered.html).toContain(expectedText)
+        expect(rendered.chunks).toEqual([expectedChunk])
+        expect(rendered.autoEntrypoints).toEqual(['src/entry-client.tsx'])
+
+        const styleHrefs = [...rendered.styleTags.matchAll(/href="([^"]+)"/g)].map(
+          match => match[1]!,
+        )
+        const cssContents = await Promise.all(
+          styleHrefs.map(href =>
+            fs.readFile(path.join(fixture.clientOutDir, href.replace(/^\//, '')), 'utf8'),
+          ),
+        )
+        const combinedCss = cssContents.join('\n')
+        for (const selector of expectedCssSelectors) {
+          expect(combinedCss).toContain(selector)
+        }
+        expect(rendered.scriptTags).toContain(defaultManifest[expectedChunk]!.file)
+        expect(rendered.linkTags).toContain(defaultManifest[expectedChunk]!.file)
+
+        const hydration = await withJsdomHydration(
+          rendered,
+          fixture.clientEntryFile,
+          async ({ container }) => {
+            // Allow React 18's async hydrateRoot commit to complete before unmounting.
+            await new Promise(resolve => setTimeout(resolve, 20))
+            expect(
+              container.querySelector(`[data-testid="${expectedTestId}"]`)?.textContent,
+            ).toBe(expectedText)
+          },
+          { route },
+        )
+        expect(hydration.recoverableErrors).toEqual([])
+        expect(hydration.consoleErrors).toEqual([])
+      }
+    },
+    30_000,
+  )
+
+  it(
+    'resolves a loadable() target inlined into the entry chunk without marking it as isEntry or duplicating assets',
+    async () => {
+      const fixture = await buildCustomFixtureApp(
+        'loadable-vite-entry-inlined-',
+        SHARED_CHUNK_FIXTURE_FILES,
+      )
+      const defaultManifest = JSON.parse(
+        await fs.readFile(fixture.defaultManifestPath, 'utf8'),
+      ) as ViteManifest
+
+      const entryChunk = defaultManifest['src/entry-client.tsx']!
+      const inlinedEntry = defaultManifest['src/InlinedBanner.tsx']
+
+      expect(inlinedEntry).toBeDefined()
+      expect(inlinedEntry!.file).toBe(entryChunk.file)
+      expect(inlinedEntry!.isDynamicEntry).toBe(true)
+      expect(inlinedEntry!.isEntry).toBeUndefined()
+
+      const ssrEntry = (await import(
+        pathToFileURL(fixture.ssrEntryFile).href
+      )) as SharedFixtureSsrEntry
+      const rendered = ssrEntry.renderRoute(fixture.manifestCopyPath, 'inlined')
+
+      expect(rendered.html).toContain('Inlined Banner v1')
+      expect(rendered.chunks).toEqual(['src/InlinedBanner.tsx'])
+      expect(rendered.autoEntrypoints).toEqual(['src/entry-client.tsx'])
+
+      // Entry script URL must appear only once (no duplicate <script> tags).
+      const scriptSrcs = [...rendered.scriptTags.matchAll(/src="([^"]+)"/g)].map(
+        match => match[1]!,
+      )
+      expect(new Set(scriptSrcs).size).toBe(scriptSrcs.length)
+      expect(scriptSrcs).toContain(`/${entryChunk.file}`)
+
+      // InlinedBanner CSS must be present once.
+      const styleHrefs = [...rendered.styleTags.matchAll(/href="([^"]+)"/g)].map(
+        match => match[1]!,
+      )
+      expect(new Set(styleHrefs).size).toBe(styleHrefs.length)
+      const cssContents = await Promise.all(
+        styleHrefs.map(href =>
+          fs.readFile(path.join(fixture.clientOutDir, href.replace(/^\//, '')), 'utf8'),
+        ),
+      )
+      expect(cssContents.join('\n')).toContain('.inlined-banner')
+
+      const hydration = await withJsdomHydration(
+        rendered,
+        fixture.clientEntryFile,
+        async ({ container }) => {
+          await new Promise(resolve => setTimeout(resolve, 20))
+          expect(
+            container.querySelector('[data-testid="inlined-banner"]')?.textContent,
+          ).toBe('Inlined Banner v1')
+        },
+        { route: 'inlined' },
+      )
+      expect(hydration.recoverableErrors).toEqual([])
+      expect(hydration.consoleErrors).toEqual([])
+    },
+    30_000,
+  )
+
+  it(
+    'augments Vite 8 BuildEnvironment.manifest via createBuilder() even when build.manifest is false and handles multi-environment buildApp()',
+    async () => {
+      const tmpDir = await fs.realpath(
+        await fs.mkdtemp(path.join(os.tmpdir(), 'loadable-vite-env-api-')),
+      )
+      tempDirs.push(tmpDir)
+
+      const srcDir = path.join(tmpDir, 'src')
+      await fs.mkdir(srcDir, { recursive: true })
+      await fs.writeFile(
+        path.join(tmpDir, 'package.json'),
+        `${JSON.stringify({ type: 'module' }, null, 2)}\n`,
+      )
+      await Promise.all(
+        Object.entries(MANUAL_GROUP_FIXTURE_FILES).map(([fileName, content]) =>
+          fs.writeFile(path.join(srcDir, fileName), content),
+        ),
+      )
+
+      const sharedAlias = {
+        '@loadable-vite/component': path.resolve(repoRoot, 'packages/component/src/index.ts'),
+        '@loadable-vite/server': path.resolve(repoRoot, 'packages/server/src/index.ts'),
+        react: path.resolve(repoRoot, 'node_modules/react'),
+        'react-dom': path.resolve(repoRoot, 'node_modules/react-dom'),
+      }
+
+      // 1) manifest: false — BuildEnvironment.manifest in memory must still be augmented.
+      const memoryBuilder = await createBuilder({
+        root: tmpDir,
+        logLevel: 'silent',
+        resolve: { alias: sharedAlias },
+        plugins: [loadableVitePlugin({ manifest: false })],
+        environments: {
+          client: {
+            build: {
+              outDir: path.join(tmpDir, 'dist-mem/client'),
+              rolldownOptions: {
+                input: path.join(srcDir, 'entry-client.tsx'),
+                preserveEntrySignatures: 'exports-only',
+                output: {
+                  codeSplitting: {
+                    groups: [
+                      {
+                        name: 'ui-group',
+                        test: /src[\\/](GroupedA|GroupedB)\.(tsx|css)$/,
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+          ssr: {
+            build: {
+              outDir: path.join(tmpDir, 'dist-mem/server'),
+              ssr: path.join(srcDir, 'entry-server.tsx'),
+            },
+          },
+        },
+      })
+
+      await memoryBuilder.buildApp()
+
+      const clientManifest = memoryBuilder.environments.client?.manifest
+      expect(clientManifest).toBeDefined()
+      expect(clientManifest?.['src/GroupedA.tsx']).toMatchObject({
+        src: 'src/GroupedA.tsx',
+        isDynamicEntry: true,
+      })
+      expect(clientManifest?.['src/GroupedB.tsx']).toMatchObject({
+        src: 'src/GroupedB.tsx',
+        isDynamicEntry: true,
+      })
+      expect(clientManifest?.['src/GroupedA.tsx']?.file).toMatch(/ui-group-[^/]+\.js$/)
+
+      // 2) manifestOutput with multi-environment buildApp(): SSR environment must not fail writeBundle.
+      const manifestCopyPath = path.join(tmpDir, 'dist-app/loadable-manifest.json')
+      const appBuilder = await createBuilder({
+        root: tmpDir,
+        logLevel: 'silent',
+        resolve: { alias: sharedAlias },
+        plugins: [loadableVitePlugin({ manifestOutput: manifestCopyPath })],
+        environments: {
+          client: {
+            build: {
+              outDir: path.join(tmpDir, 'dist-app/client'),
+              rolldownOptions: {
+                input: path.join(srcDir, 'entry-client.tsx'),
+                preserveEntrySignatures: 'exports-only',
+                output: {
+                  codeSplitting: {
+                    groups: [
+                      {
+                        name: 'ui-group',
+                        test: /src[\\/](GroupedA|GroupedB)\.(tsx|css)$/,
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+          ssr: {
+            build: {
+              outDir: path.join(tmpDir, 'dist-app/server'),
+              ssr: path.join(srcDir, 'entry-server.tsx'),
+            },
+          },
+        },
+      })
+
+      await appBuilder.buildApp()
+
+      const copied = JSON.parse(
+        await fs.readFile(manifestCopyPath, 'utf8'),
+      ) as ViteManifest
+      expect(copied['src/GroupedA.tsx']?.file).toMatch(/ui-group-[^/]+\.js$/)
+      expect(copied['src/GroupedB.tsx']?.file).toBe(copied['src/GroupedA.tsx']?.file)
     },
     30_000,
   )

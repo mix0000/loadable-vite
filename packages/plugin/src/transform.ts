@@ -243,7 +243,7 @@ function toPosix(filePath: string): string {
   return filePath.replace(/\\/g, '/')
 }
 
-function toManifestKey(resolved: string | null, specifier: string, root?: string): string {
+export function toManifestKey(resolved: string | null, specifier: string, root?: string): string {
   if (!resolved) return specifier
   const clean = resolved.split(/[?#]/)[0] ?? resolved
   const posixResolved = toPosix(clean)

@@ -7,6 +7,11 @@ import {
   transformLoadable,
   type TransformLoadableOptions,
 } from './index.js'
+import {
+  augmentManifestWithDynamicModules,
+  type BundleOutputLike,
+  type ViteManifest,
+} from './manifest.js'
 
 const ROOT = '/project'
 const IMPORTER = '/project/src/App.tsx'
@@ -506,5 +511,215 @@ describe('@loadable-vite/plugin — Vite 8 plugin hooks', () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true })
     }
+  })
+
+  it('augments manifest in post-order generateBundle for shared, grouped, and entry-inlined dynamic targets', () => {
+    const manifest: ViteManifest = {
+      'src/entry.tsx': {
+        file: 'assets/entry-abc.js',
+        name: 'entry',
+        src: 'src/entry.tsx',
+        isEntry: true,
+        css: ['assets/entry-abc.css'],
+        dynamicImports: ['_shared-123.js'],
+      },
+      '_dep-999.js': {
+        file: 'assets/dep-999.js',
+        name: 'dep',
+        css: ['assets/dep-999.css'],
+      },
+      '_shared-123.js': {
+        file: 'assets/shared-123.js',
+        name: 'shared',
+        imports: ['_dep-999.js'],
+        css: ['assets/shared-123.css'],
+        assets: ['assets/icon.svg'],
+        integrity: 'sha384-abc',
+      },
+    }
+
+    const bundle: Record<string, BundleOutputLike> = {
+      'assets/entry-abc.js': {
+        type: 'chunk',
+        fileName: 'assets/entry-abc.js',
+        moduleIds: [
+          '\0rolldown/runtime.js',
+          '/project/src/entry.tsx',
+          '/project/src/InlinedBanner.tsx',
+        ],
+      },
+      'assets/shared-123.js': {
+        type: 'chunk',
+        fileName: 'assets/shared-123.js',
+        moduleIds: [
+          '/project/src/SharedWidget.tsx',
+          '/project/src/staticOnly.ts',
+        ],
+        imports: ['assets/dep-999.js'],
+      },
+      '.vite/manifest.json': {
+        type: 'asset',
+        source: JSON.stringify(manifest, null, 2),
+      },
+    }
+
+    const plugin = loadableVitePlugin()
+    const configResolved =
+      typeof plugin.configResolved === 'function'
+        ? plugin.configResolved
+        : plugin.configResolved?.handler
+    configResolved?.call(
+      {} as never,
+      {
+        root: '/project',
+        build: { outDir: 'dist', manifest: true, ssr: false },
+      } as never,
+    )
+
+    const generateBundle = plugin.generateBundle
+    expect(generateBundle).toBeTypeOf('object')
+    if (!generateBundle || typeof generateBundle === 'function') {
+      throw new Error('Expected object-form generateBundle hook with order: post')
+    }
+    expect(generateBundle.order).toBe('post')
+
+    const dynamicTargets = new Set([
+      '/project/src/SharedWidget.tsx',
+      '/project/src/InlinedBanner.tsx',
+      '/project/src/entry.tsx',
+    ])
+
+    const fakeEnv = {
+      mode: 'build',
+      config: { root: '/project', consumer: 'client', build: { manifest: true } },
+      manifest: undefined as ViteManifest | undefined,
+    }
+
+    generateBundle.handler.call(
+      {
+        environment: fakeEnv,
+        getModuleInfo: (id: string) =>
+          dynamicTargets.has(id)
+            ? { dynamicImporters: ['/project/src/App.tsx'] }
+            : { dynamicImporters: [] },
+      } as never,
+      {} as never,
+      bundle as never,
+      true,
+    )
+
+    const manifestAsset = bundle['.vite/manifest.json']
+    if (!manifestAsset || manifestAsset.type !== 'asset') {
+      throw new Error('Expected manifest asset')
+    }
+
+    const updated = JSON.parse(String(manifestAsset.source)) as ViteManifest
+
+    // Existing entry chunk is never overwritten.
+    expect(updated['src/entry.tsx']?.isEntry).toBe(true)
+
+    // Shared chunk target gets full metadata without name/isEntry.
+    expect(updated['src/SharedWidget.tsx']).toEqual({
+      file: 'assets/shared-123.js',
+      src: 'src/SharedWidget.tsx',
+      isDynamicEntry: true,
+      imports: ['_dep-999.js'],
+      css: ['assets/shared-123.css'],
+      assets: ['assets/icon.svg'],
+      integrity: 'sha384-abc',
+    })
+
+    // Entry-inlined target omits isEntry, name, and dynamicImports.
+    expect(updated['src/InlinedBanner.tsx']).toEqual({
+      file: 'assets/entry-abc.js',
+      src: 'src/InlinedBanner.tsx',
+      isDynamicEntry: true,
+      css: ['assets/entry-abc.css'],
+    })
+
+    // Non-dynamic and virtual modules are not added.
+    expect(updated['src/staticOnly.ts']).toBeUndefined()
+    expect(Object.keys(updated).some((k) => k.includes('runtime.js'))).toBe(false)
+
+    // Environment manifest reference stays synced.
+    expect(fakeEnv.manifest).toEqual(updated)
+  })
+
+  it('skips manifest augmentation on SSR builds and normalizes Windows paths to POSIX keys', () => {
+    const manifest: ViteManifest = {
+      '_shared-1.js': {
+        file: 'assets/shared-1.js',
+        css: ['assets/shared-1.css'],
+      },
+    }
+
+    const changed = augmentManifestWithDynamicModules(
+      manifest,
+      {
+        'assets/shared-1.js': {
+          type: 'chunk',
+          fileName: 'assets/shared-1.js',
+          moduleIds: ['C:\\Users\\Dev\\App\\src\\components\\Shared.tsx'],
+        },
+      },
+      {
+        root: 'c:\\Users\\Dev\\App',
+        getModuleInfo: () => ({ dynamicImporters: ['C:\\Users\\Dev\\App\\src\\App.tsx'] }),
+      },
+    )
+
+    expect(changed).toBe(true)
+    expect(manifest['src/components/Shared.tsx']).toEqual({
+      file: 'assets/shared-1.js',
+      src: 'src/components/Shared.tsx',
+      isDynamicEntry: true,
+      css: ['assets/shared-1.css'],
+    })
+
+    // SSR build should be a no-op in generateBundle.
+    const ssrBundle: Record<string, BundleOutputLike> = {
+      'assets/shared-1.js': {
+        type: 'chunk',
+        fileName: 'assets/shared-1.js',
+        moduleIds: ['/project/src/Shared.tsx'],
+      },
+      '.vite/manifest.json': {
+        type: 'asset',
+        source: '{"_shared-1.js":{"file":"assets/shared-1.js"}}',
+      },
+    }
+
+    const ssrPlugin = loadableVitePlugin()
+    const configResolved =
+      typeof ssrPlugin.configResolved === 'function'
+        ? ssrPlugin.configResolved
+        : ssrPlugin.configResolved?.handler
+    configResolved?.call(
+      {} as never,
+      {
+        root: '/project',
+        build: { outDir: 'dist', manifest: true, ssr: true },
+      } as never,
+    )
+
+    const generateBundle = ssrPlugin.generateBundle
+    if (!generateBundle || typeof generateBundle === 'function') {
+      throw new Error('Expected object-form generateBundle hook')
+    }
+
+    generateBundle.handler.call(
+      {
+        getModuleInfo: () => ({ dynamicImporters: ['/project/src/App.tsx'] }),
+      } as never,
+      {} as never,
+      ssrBundle as never,
+      true,
+    )
+
+    const asset = ssrBundle['.vite/manifest.json']
+    if (!asset || asset.type !== 'asset') throw new Error('Expected manifest asset')
+    expect(JSON.parse(String(asset.source))).toEqual({
+      '_shared-1.js': { file: 'assets/shared-1.js' },
+    })
   })
 })
