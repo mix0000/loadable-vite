@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { JSDOM } from 'jsdom'
-import { build } from 'vite'
+import { build, createBuilder } from 'vite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { loadableVitePlugin } from './index.js'
 
@@ -1449,6 +1449,129 @@ describe('@loadable-vite E2E — shared, manual-grouped, and entry-inlined loada
         ),
       )
       expect(cssContents.join('\n')).toContain('.inlined-banner')
+    },
+    30_000,
+  )
+
+  it(
+    'augments Vite 8 BuildEnvironment.manifest via createBuilder() even when build.manifest is false and handles multi-environment buildApp()',
+    async () => {
+      const tmpDir = await fs.realpath(
+        await fs.mkdtemp(path.join(os.tmpdir(), 'loadable-vite-env-api-')),
+      )
+      tempDirs.push(tmpDir)
+
+      const srcDir = path.join(tmpDir, 'src')
+      await fs.mkdir(srcDir, { recursive: true })
+      await fs.writeFile(
+        path.join(tmpDir, 'package.json'),
+        `${JSON.stringify({ type: 'module' }, null, 2)}\n`,
+      )
+      await Promise.all(
+        Object.entries(MANUAL_GROUP_FIXTURE_FILES).map(([fileName, content]) =>
+          fs.writeFile(path.join(srcDir, fileName), content),
+        ),
+      )
+
+      const sharedAlias = {
+        '@loadable-vite/component': path.resolve(repoRoot, 'packages/component/src/index.ts'),
+        '@loadable-vite/server': path.resolve(repoRoot, 'packages/server/src/index.ts'),
+        react: path.resolve(repoRoot, 'node_modules/react'),
+        'react-dom': path.resolve(repoRoot, 'node_modules/react-dom'),
+      }
+
+      // 1) manifest: false — BuildEnvironment.manifest in memory must still be augmented.
+      const memoryBuilder = await createBuilder({
+        root: tmpDir,
+        logLevel: 'silent',
+        resolve: { alias: sharedAlias },
+        plugins: [loadableVitePlugin({ manifest: false })],
+        environments: {
+          client: {
+            build: {
+              outDir: path.join(tmpDir, 'dist-mem/client'),
+              rolldownOptions: {
+                input: path.join(srcDir, 'entry-client.tsx'),
+                preserveEntrySignatures: 'exports-only',
+                output: {
+                  codeSplitting: {
+                    groups: [
+                      {
+                        name: 'ui-group',
+                        test: /src[\\/](GroupedA|GroupedB)\.(tsx|css)$/,
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+          ssr: {
+            build: {
+              outDir: path.join(tmpDir, 'dist-mem/server'),
+              ssr: path.join(srcDir, 'entry-server.tsx'),
+            },
+          },
+        },
+      })
+
+      await memoryBuilder.buildApp()
+
+      const clientManifest = memoryBuilder.environments.client?.manifest
+      expect(clientManifest).toBeDefined()
+      expect(clientManifest?.['src/GroupedA.tsx']).toMatchObject({
+        src: 'src/GroupedA.tsx',
+        isDynamicEntry: true,
+      })
+      expect(clientManifest?.['src/GroupedB.tsx']).toMatchObject({
+        src: 'src/GroupedB.tsx',
+        isDynamicEntry: true,
+      })
+      expect(clientManifest?.['src/GroupedA.tsx']?.file).toMatch(/ui-group-[^/]+\.js$/)
+
+      // 2) manifestOutput with multi-environment buildApp(): SSR environment must not fail writeBundle.
+      const manifestCopyPath = path.join(tmpDir, 'dist-app/loadable-manifest.json')
+      const appBuilder = await createBuilder({
+        root: tmpDir,
+        logLevel: 'silent',
+        resolve: { alias: sharedAlias },
+        plugins: [loadableVitePlugin({ manifestOutput: manifestCopyPath })],
+        environments: {
+          client: {
+            build: {
+              outDir: path.join(tmpDir, 'dist-app/client'),
+              rolldownOptions: {
+                input: path.join(srcDir, 'entry-client.tsx'),
+                preserveEntrySignatures: 'exports-only',
+                output: {
+                  codeSplitting: {
+                    groups: [
+                      {
+                        name: 'ui-group',
+                        test: /src[\\/](GroupedA|GroupedB)\.(tsx|css)$/,
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+          ssr: {
+            build: {
+              outDir: path.join(tmpDir, 'dist-app/server'),
+              ssr: path.join(srcDir, 'entry-server.tsx'),
+            },
+          },
+        },
+      })
+
+      await appBuilder.buildApp()
+
+      const copied = JSON.parse(
+        await fs.readFile(manifestCopyPath, 'utf8'),
+      ) as ViteManifest
+      expect(copied['src/GroupedA.tsx']?.file).toMatch(/ui-group-[^/]+\.js$/)
+      expect(copied['src/GroupedB.tsx']?.file).toBe(copied['src/GroupedA.tsx']?.file)
     },
     30_000,
   )

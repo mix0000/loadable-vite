@@ -590,7 +590,8 @@ describe('@loadable-vite/plugin — Vite 8 plugin hooks', () => {
     ])
 
     const fakeEnv = {
-      config: { consumer: 'client', build: { manifest: true } },
+      mode: 'build',
+      config: { root: '/project', consumer: 'client', build: { manifest: true } },
       manifest: undefined as ViteManifest | undefined,
     }
 

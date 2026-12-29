@@ -100,16 +100,15 @@ export function loadableVitePlugin(options: LoadableVitePluginOptions = {}): Plu
         if (/[\\/]node_modules[\\/]/.test(cleanId)) return null
         if (!/\.[cm]?[jt]sx?$/.test(cleanId)) return null
 
-        const env = (this as { environment?: { config?: { consumer?: string } } })
-          .environment
         const ssr = Boolean(
           transformOptions?.ssr ??
-            (env?.config?.consumer ? env.config.consumer === 'server' : isSsrBuild),
+            (this.environment ? this.environment.config.consumer === 'server' : isSsrBuild),
         )
+        const root = this.environment?.config.root ?? resolvedRoot
 
         const result = await transformLoadable(code, {
           id: cleanId,
-          root: resolvedRoot,
+          root,
           ssr,
           signatures: options.signatures,
           resolveImport: async (specifier, importer) => {
@@ -138,60 +137,65 @@ export function loadableVitePlugin(options: LoadableVitePluginOptions = {}): Plu
     generateBundle: {
       order: 'post',
       handler(_outputOptions, bundle) {
-        const env = (
-          this as {
-            environment?: {
-              config?: { consumer?: string; build?: { manifest?: boolean | string } }
-              manifest?: ViteManifest
-            }
-          }
-        ).environment
-
-        const ssr = Boolean(
-          env?.config?.consumer ? env.config.consumer === 'server' : isSsrBuild,
-        )
+        const ssr = this.environment
+          ? this.environment.config.consumer === 'server'
+          : isSsrBuild
         if (ssr) return
 
-        const manifestConfig = env?.config?.build?.manifest ?? resolvedManifest
-        if (!manifestConfig) return
+        const buildEnv = this.environment?.mode === 'build' ? this.environment : undefined
+        const manifestConfig = this.environment?.config.build.manifest ?? resolvedManifest
+        const manifestAssetCandidate = manifestConfig
+          ? bundle[getManifestRelativePath(manifestConfig)]
+          : undefined
+        const manifestAsset =
+          manifestAssetCandidate?.type === 'asset' ? manifestAssetCandidate : undefined
 
-        const manifestRel = getManifestRelativePath(manifestConfig)
-        const manifestAsset = bundle[manifestRel]
-        if (!manifestAsset || manifestAsset.type !== 'asset') return
+        let manifest: ViteManifest | undefined
+        if (manifestAsset) {
+          const rawSource =
+            typeof manifestAsset.source === 'string'
+              ? manifestAsset.source
+              : Buffer.from(manifestAsset.source).toString('utf8')
+          manifest = JSON.parse(rawSource) as ViteManifest
+        } else {
+          manifest = buildEnv?.manifest
+        }
+        if (!manifest) return
 
-        const rawSource =
-          typeof manifestAsset.source === 'string'
-            ? manifestAsset.source
-            : Buffer.from(manifestAsset.source).toString('utf8')
-
-        const manifest = JSON.parse(rawSource) as ViteManifest
+        const root = this.environment?.config.root ?? resolvedRoot
         const changed = augmentManifestWithDynamicModules(manifest, bundle, {
-          root: resolvedRoot,
+          root,
           getModuleInfo: (id) => this.getModuleInfo?.(id),
         })
 
         if (!changed) return
 
-        manifestAsset.source = JSON.stringify(manifest, null, 2)
-        if (env && 'manifest' in env) {
-          env.manifest = manifest
+        if (manifestAsset) {
+          manifestAsset.source = JSON.stringify(manifest, null, 2)
+        }
+        if (buildEnv) {
+          buildEnv.manifest = manifest
         }
       },
     },
 
     async writeBundle(outputOptions) {
-      if (!options.manifestOutput || isSsrBuild || !resolvedManifest) return
+      const ssr = this.environment
+        ? this.environment.config.consumer === 'server'
+        : isSsrBuild
+      const manifestConfig = this.environment?.config.build.manifest ?? resolvedManifest
+      if (!options.manifestOutput || ssr || !manifestConfig) return
 
+      const root = this.environment?.config.root ?? resolvedRoot
+      const envOutDir = this.environment?.config.build.outDir ?? resolvedOutDir
       const outDir =
         outputOptions.dir ??
-        (path.isAbsolute(resolvedOutDir)
-          ? resolvedOutDir
-          : path.resolve(resolvedRoot, resolvedOutDir))
-      const manifestRel = getManifestRelativePath(resolvedManifest)
+        (path.isAbsolute(envOutDir) ? envOutDir : path.resolve(root, envOutDir))
+      const manifestRel = getManifestRelativePath(manifestConfig)
       const srcPath = path.resolve(outDir, manifestRel)
       const destPath = path.isAbsolute(options.manifestOutput)
         ? options.manifestOutput
-        : path.resolve(resolvedRoot, options.manifestOutput)
+        : path.resolve(root, options.manifestOutput)
 
       await fs.mkdir(path.dirname(destPath), { recursive: true })
       await fs.copyFile(srcPath, destPath)

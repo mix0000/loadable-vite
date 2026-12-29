@@ -1,15 +1,7 @@
+import type { ManifestChunk } from 'vite'
 import { toManifestKey } from './transform.js'
 
-export interface ManifestEntry {
-  file: string
-  name?: string
-  src?: string
-  isEntry?: boolean
-  isDynamicEntry?: boolean
-  imports?: string[]
-  dynamicImports?: string[]
-  css?: string[]
-  assets?: string[]
+export type ManifestEntry = ManifestChunk & {
   integrity?: string
 }
 
